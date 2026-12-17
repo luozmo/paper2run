@@ -249,7 +249,7 @@ def _make_repo_selector(
 def _make_plan_reviewer(
     reporter: ProgressReporter,
 ) -> Callable[[ReproductionPlan], PlanReviewDecision]:
-    """Display ranked candidate experiments and return approval or feedback."""
+    """Display concise candidates and optionally show one detail view."""
 
     def review(plan: ReproductionPlan) -> PlanReviewDecision:
         candidates = sorted(
@@ -261,74 +261,148 @@ def _make_plan_reviewer(
             "人工确认",
             f"等待用户确认复现计划，候选实验 {len(candidates)} 个",
         )
-        lines = ["", "[复现计划确认] DSH 生成的候选实验（按推荐度排序）："]
+        candidate_ids = {item.candidate_id for item in candidates}
+        recommended_id: str | None = None
         if candidates:
+            recommended_id = (
+                plan.selected_experiment_id
+                if plan.selected_experiment_id in candidate_ids
+                else candidates[0].candidate_id
+            )
+
+        def show_candidates() -> None:
+            lines = ["", "[复现计划确认] 候选实验（按推荐度排序）："]
             for index, candidate in enumerate(candidates, 1):
-                selected_id = (
-                    plan.selected_experiment_id
-                    or candidates[0].candidate_id
+                marker = (
+                    "（当前推荐）"
+                    if candidate.candidate_id == recommended_id
+                    else ""
                 )
-                marker = "（当前推荐）" if candidate.candidate_id == selected_id else ""
                 lines.append(
                     f"  {index}. [{candidate.recommendation_score:.2f}] "
                     f"{candidate.experiment_name}{marker}"
                 )
-                details: list[str] = []
-                if candidate.dataset:
-                    details.append(f"数据集：{candidate.dataset}")
-                dataset_plan_text = _describe_dataset_plan(
-                    candidate.dataset_plan
-                )
-                if dataset_plan_text:
-                    details.append(f"数据准备：{dataset_plan_text}")
-                if candidate.model:
-                    details.append(f"模型：{candidate.model}")
-                if candidate.configuration:
-                    details.append(_brief(candidate.configuration, 120))
-                details.append(
-                    f"指标：{candidate.metric.name} = "
-                    f"{candidate.metric.paper_value_text}"
-                )
-                lines.append("     " + "｜".join(details))
-                lines.append(
-                    "     推荐理由："
-                    + _brief(candidate.recommendation_reason, 180)
-                )
             lines.extend(
                 [
-                    f"  容差：±{plan.tolerance_relative * 100:.1f}%",
+                    f"  共 {len(candidates)} 个候选；"
+                    f"容差：±{plan.tolerance_relative * 100:.1f}%",
                     f"  成功标准：{_brief(plan.success_definition, 280)}",
                     "",
                     (
-                        "输入 y 选择第 1 个推荐实验，输入编号选择其他候选，"
-                        "输入 n 停止，或直接输入修改意见让 DSH 重新生成："
+                        "输入编号查看详情；输入 y 确认第 1 个推荐实验；"
+                        "输入 n 停止；或直接输入修改意见让 DSH 重新生成："
                     ),
                 ]
             )
-        else:
+            print("\n".join(lines), file=sys.stderr, flush=True)
+
+        def show_candidate_detail(index: int) -> None:
+            candidate = candidates[index - 1]
+            marker = (
+                "（当前推荐）"
+                if candidate.candidate_id == recommended_id
+                else ""
+            )
+            lines = [
+                "",
+                (
+                    f"[候选 {candidate.candidate_id} 详情] "
+                    f"{index}. {candidate.experiment_name}{marker}"
+                ),
+            ]
+            if candidate.dataset:
+                lines.append(f"  数据集：{candidate.dataset}")
+            dataset_plan_text = _describe_dataset_plan(
+                candidate.dataset_plan
+            )
+            lines.append(
+                f"  数据准备：{dataset_plan_text or '未声明'}"
+            )
+            if candidate.model:
+                lines.append(f"  模型：{candidate.model}")
+            if candidate.configuration:
+                lines.append(
+                    "  配置：" + _brief(candidate.configuration, 500)
+                )
+            lines.append(
+                f"  指标：{candidate.metric.name} = "
+                f"{candidate.metric.paper_value_text}"
+            )
+            paper_evidence = [
+                evidence
+                for evidence in candidate.metric.evidence
+                if evidence.page is not None
+            ]
+            evidence_items = paper_evidence or candidate.metric.evidence
+            if evidence_items:
+                lines.append("  论文证据：")
+                for evidence in evidence_items[:3]:
+                    quote = (
+                        f"：{_brief(evidence.quote, 180)}"
+                        if evidence.quote
+                        else ""
+                    )
+                    page_text = (
+                        f"p.{evidence.page} "
+                        if evidence.page is not None
+                        else ""
+                    )
+                    lines.append(
+                        f"    - {page_text}{evidence.locator}{quote}"
+                    )
+            lines.append(
+                f"  推荐度：{candidate.recommendation_score:.2f}"
+            )
+            lines.append(
+                "  推荐理由："
+                + _brief(candidate.recommendation_reason, 500)
+            )
+            if candidate.risks:
+                lines.append("  风险：")
+                for risk in candidate.risks:
+                    lines.append("    - " + _brief(risk, 220))
             lines.extend(
                 [
-                    f"  实验：{plan.experiment_name}",
-                    f"  数据集：{plan.dataset or '未指定'}",
-                    (
-                        "  数据准备："
-                        + (
-                            _describe_dataset_plan(plan.dataset_plan)
-                            or "未声明"
-                        )
-                    ),
-                    f"  指标：{plan.metric.name} = {plan.metric.paper_value_text}",
-                    f"  容差：±{plan.tolerance_relative * 100:.1f}%",
-                    f"  选择理由：{_brief(plan.selection_reason, 220)}",
-                    f"  成功标准：{_brief(plan.success_definition, 280)}",
                     "",
                     (
-                        "输入 y 确认并继续生成环境方案，输入 n 停止，"
+                        "输入 y 确认此实验；输入 b 返回候选列表；"
+                        "输入其他编号继续查看；输入 n 停止；"
                         "或直接输入修改意见让 DSH 重新生成："
                     ),
                 ]
             )
-        print("\n".join(lines), file=sys.stderr, flush=True)
+            print("\n".join(lines), file=sys.stderr, flush=True)
+
+        def show_single_plan() -> None:
+            lines = [
+                "",
+                "[复现计划确认] 当前推荐实验：",
+                f"  实验：{plan.experiment_name}",
+                f"  数据集：{plan.dataset or '未指定'}",
+                (
+                    "  数据准备："
+                    + (
+                        _describe_dataset_plan(plan.dataset_plan)
+                        or "未声明"
+                    )
+                ),
+                f"  指标：{plan.metric.name} = {plan.metric.paper_value_text}",
+                f"  容差：±{plan.tolerance_relative * 100:.1f}%",
+                f"  选择理由：{_brief(plan.selection_reason, 220)}",
+                f"  成功标准：{_brief(plan.success_definition, 280)}",
+                "",
+                (
+                    "输入 y 确认并继续生成环境方案，输入 n 停止，"
+                    "或直接输入修改意见让 DSH 重新生成："
+                ),
+            ]
+            print("\n".join(lines), file=sys.stderr, flush=True)
+
+        viewed_index: int | None = None
+        if candidates:
+            show_candidates()
+        else:
+            show_single_plan()
 
         while True:
             print("> ", end="", file=sys.stderr, flush=True)
@@ -348,31 +422,58 @@ def _make_plan_reviewer(
             if not text_value or lowered in {"n", "no", "停止", "/stop"}:
                 reporter.record("人工确认", "用户停止复现计划")
                 return PlanReviewDecision("stop")
-            if lowered in {"y", "yes", "确认", "是"}:
-                selected_id = (
-                    plan.selected_experiment_id
-                    or (candidates[0].candidate_id if candidates else None)
-                )
+
+            if not candidates:
+                if lowered in {"y", "yes", "确认", "是"}:
+                    reporter.record(
+                        "人工确认",
+                        f"已确认复现计划：{plan.experiment_name}",
+                    )
+                    return PlanReviewDecision("approve")
                 reporter.record(
                     "人工确认",
-                    f"已确认复现计划：{plan.experiment_name}",
+                    f"用户要求修改复现计划：{text_value}",
+                )
+                return PlanReviewDecision("revise", text_value)
+
+            if lowered in {"b", "back", "返回"}:
+                viewed_index = None
+                show_candidates()
+                continue
+
+            if lowered in {"y", "yes", "确认", "是"}:
+                if viewed_index is not None:
+                    chosen = candidates[viewed_index - 1]
+                else:
+                    chosen = next(
+                        (
+                            candidate
+                            for candidate in candidates
+                            if candidate.candidate_id == recommended_id
+                        ),
+                        candidates[0],
+                    )
+                reporter.record(
+                    "人工确认",
+                    f"已确认复现计划：{chosen.experiment_name}",
                 )
                 return PlanReviewDecision(
                     "approve",
-                    selected_experiment_id=selected_id,
+                    selected_experiment_id=chosen.candidate_id,
                 )
-            if candidates and text_value.isdigit():
+
+            if text_value.isdigit():
                 index = int(text_value)
                 if 1 <= index <= len(candidates):
+                    viewed_index = index
                     chosen = candidates[index - 1]
                     reporter.record(
                         "人工确认",
-                        f"已选择复现实验：{chosen.experiment_name}",
+                        "查看候选详情："
+                        f"{chosen.candidate_id} {chosen.experiment_name}",
                     )
-                    return PlanReviewDecision(
-                        "approve",
-                        selected_experiment_id=chosen.candidate_id,
-                    )
+                    show_candidate_detail(index)
+                    continue
                 print(
                     f"编号必须在 1 到 {len(candidates)} 之间。",
                     file=sys.stderr,
@@ -503,6 +604,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.repo_url:
             report = report.model_copy(
                 update={"selected_repo_url": args.repo_url}
+            )
+        elif report.selected_repo_url:
+            reporter.record(
+                "仓库发现",
+                "DSH 从论文中识别到仓库建议："
+                f"{report.selected_repo_url}；继续进入候选确认",
+            )
+            report = report.model_copy(
+                update={"selected_repo_url": None}
             )
 
         job_dir = workspace.parent

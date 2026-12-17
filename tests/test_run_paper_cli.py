@@ -171,6 +171,7 @@ def _prepare_cli_case(
     agent_actions: list[dict] | None = None,
     preflight_status: str = "local",
     agent_holder: list[FakeAgent] | None = None,
+    preselected_repo_url: str | None = None,
 ) -> tuple[Path, Path]:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -208,6 +209,7 @@ def _prepare_cli_case(
                 evidence=[paper_evidence],
             )
         ],
+        selected_repo_url=preselected_repo_url,
     )
     analysis = PaperAnalysisRun(
         report=report,
@@ -315,6 +317,56 @@ def _assert_generated_files(workspace: Path) -> None:
     assert (workspace / "environment" / "agent_events.jsonl").is_file()
     assert (workspace / "logs" / "cli.log").is_file()
 
+
+def test_main_confirms_repo_url_even_when_dsh_suggests_one(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", FakeTTY("y\n"))
+    pdf_path, workspace = _prepare_cli_case(
+        tmp_path,
+        monkeypatch,
+        preselected_repo_url="https://github.com/example/local-repo",
+    )
+
+    assert run_paper_module.main(
+        [str(pdf_path), "--job-id", "cli-job"]
+    ) == 0
+
+    captured = capsys.readouterr()
+    assert "[仓库确认]" in captured.err
+    assert "使用指定仓库" not in captured.err
+    log_text = (workspace / "logs" / "cli.log").read_text(
+        encoding="utf-8"
+    )
+    assert "DSH 从论文中识别到仓库建议" in log_text
+
+
+def test_main_explicit_repo_url_skips_confirmation(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", FakeTTY(""))
+    pdf_path, workspace = _prepare_cli_case(tmp_path, monkeypatch)
+
+    assert run_paper_module.main(
+        [
+            str(pdf_path),
+            "--job-id",
+            "cli-job",
+            "--repo-url",
+            "https://github.com/example/local-repo",
+        ]
+    ) == 0
+
+    captured = capsys.readouterr()
+    assert "[仓库确认]" not in captured.err
+    log_text = (workspace / "logs" / "cli.log").read_text(
+        encoding="utf-8"
+    )
+    assert "使用指定仓库" in log_text
 
 def test_main_defaults_to_concise_progress_and_summary(
     tmp_path: Path,
@@ -564,7 +616,7 @@ def test_main_run_experiment_wires_reproduction_workflow(
     assert saved_plan["dataset_plan"]["mode"] == "download"
     assert saved_plan["dataset_plan"]["filename"] == "tiny.csv"
 
-def test_plan_reviewer_lists_ranked_candidates_and_selects_by_number(
+def test_plan_reviewer_lists_candidates_and_confirms_viewed_by_number(
     monkeypatch,
     capsys,
 ) -> None:
@@ -628,19 +680,24 @@ def test_plan_reviewer_lists_ranked_candidates_and_selects_by_number(
         steps=[{"id": "S1", "goal": "run experiment"}],
         risks=["base risk"],
     )
-    monkeypatch.setattr(sys, "stdin", FakeTTY("2\n"))
+    monkeypatch.setattr(sys, "stdin", FakeTTY("2\ny\n"))
     reporter = run_paper_module.ProgressReporter(stream=io.StringIO())
 
     decision = run_paper_module._make_plan_reviewer(reporter)(plan)
 
     captured = capsys.readouterr()
+    assert "候选实验（按推荐度排序）" in captured.err
     assert "1. [0.90]" in captured.err
     assert "2. [0.60]" in captured.err
+    assert "输入编号查看详情" in captured.err
+    assert "[候选 E2 详情]" in captured.err
     assert "ETTh1 DLinear T=96" in captured.err
     assert (
         "数据准备：下载 https://example.test/etth1.csv → etth1.csv"
         in captured.err
     )
+    assert captured.err.count("数据准备：下载") == 1
+    assert "输入 y 确认此实验" in captured.err
     assert decision.action == "approve"
     assert decision.selected_experiment_id == "E2"
 
@@ -654,6 +711,59 @@ def test_plan_reviewer_lists_ranked_candidates_and_selects_by_number(
     )
     assert selected.metric.paper_value == 0.056
     assert selected.risks == ["candidate risk", "base risk"]
+
+
+
+def test_plan_reviewer_returns_to_list_and_confirms_recommended(
+    monkeypatch,
+    capsys,
+) -> None:
+    metric = {
+        "name": "MSE",
+        "paper_value": 0.1,
+        "paper_value_text": "0.1",
+        "evidence": [
+            {"locator": "Table 1", "quote": "0.1", "page": 1}
+        ],
+    }
+    plan = ReproductionPlan(
+        paper_title="Test Paper",
+        repository_url="https://github.com/example/repo",
+        repository_status="likely_official",
+        experiment_name="Demo experiment",
+        dataset="Demo",
+        selection_reason="smallest experiment",
+        metric=metric,
+        experiment_candidates=[
+            ExperimentCandidate(
+                candidate_id="E1",
+                experiment_name="Demo experiment",
+                dataset="Demo",
+                model="DemoModel",
+                configuration="demo config",
+                metric=metric,
+                recommendation_score=0.9,
+                recommendation_reason="easy to run",
+            )
+        ],
+        selected_experiment_id="E1",
+        tolerance_relative=0.1,
+        tolerance_reason="test tolerance",
+        success_definition="obtain metric",
+        steps=[{"id": "S1", "goal": "run experiment"}],
+    )
+    monkeypatch.setattr(sys, "stdin", FakeTTY("1\nb\ny\n"))
+    reporter = run_paper_module.ProgressReporter(stream=io.StringIO())
+
+    decision = run_paper_module._make_plan_reviewer(reporter)(plan)
+
+    captured = capsys.readouterr()
+    assert "[候选 E1 详情]" in captured.err
+    assert captured.err.count("候选实验（按推荐度排序）") >= 2
+    assert "输入 y 确认第 1 个推荐实验" in captured.err
+    assert decision.action == "approve"
+    assert decision.selected_experiment_id == "E1"
+
 
 def test_reproduction_modules_register_spec_builder_and_dataset_provider() -> None:
     modules = run_paper_module._build_reproduction_modules()

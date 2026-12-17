@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -17,11 +18,15 @@ def prepare_workspace_docker_config(
     destination = root / "docker-config"
     destination.mkdir(parents=True, exist_ok=True)
 
-    source = (
-        Path(source_home).resolve()
-        if source_home is not None
-        else (Path.home() / ".docker").resolve()
-    )
+    if source_home is not None:
+        source = Path(source_home).expanduser().resolve()
+    else:
+        configured_home = os.getenv("DOCKER_CONFIG")
+        source = Path(
+            configured_home
+            if configured_home
+            else (Path.home() / ".docker")
+        ).expanduser().resolve()
     context_name = "default"
     source_config = source / "config.json"
     if source_config.is_file():

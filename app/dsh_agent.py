@@ -290,6 +290,17 @@ class PaperAnalysisAgent:
         """Ask the DSH agent to write a Dockerfile and environment plan."""
         output_dir = Path(output_dir).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
+        repository_root = Path(repository_path).resolve()
+        try:
+            expected_build_context = os.path.relpath(
+                repository_root,
+                output_dir,
+            ).replace("\\", "/")
+        except ValueError as exc:
+            raise DshAgentError(
+                "仓库目录与环境目录位于不同磁盘，"
+                "无法生成相对 build_context"
+            ) from exc
 
         prompt = self.prompt_loader.render_task(
             "plan_environment",
@@ -297,10 +308,12 @@ class PaperAnalysisAgent:
                 mode="json",
                 exclude={"experiment_candidates"},
             ),
-            repository_path=str(repository_path),
+            repository_path=str(repository_root),
             repository_inspection=repository_inspection.model_dump(
                 mode="json"
             ),
+            environment_dir=str(output_dir),
+            expected_build_context=expected_build_context,
             output_schema=EnvironmentPlan.model_json_schema(),
         )
         (output_dir / "prompt.md").write_text(
@@ -315,6 +328,9 @@ class PaperAnalysisAgent:
         )
         payload = extract_json_object(response)
         environment_plan = EnvironmentPlan.model_validate(payload)
+        environment_plan = environment_plan.model_copy(
+            update={"build_context": expected_build_context}
+        )
 
         dockerfile = output_dir / "Dockerfile"
         if not dockerfile.is_file():

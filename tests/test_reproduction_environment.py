@@ -71,10 +71,67 @@ def test_plan_environment_writes_dockerfile_and_plan(tmp_path: Path) -> None:
     )
 
     assert environment_plan.base_image == "python:3.10-slim"
+    assert environment_plan.build_context == (
+        "../repositories/crisbodnar--ndp"
+    )
     assert (tmp_path / "environment" / "Dockerfile").is_file()
-    assert (tmp_path / "environment" / "environment_plan.json").is_file()
+    saved = json.loads(
+        (tmp_path / "environment" / "environment_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["build_context"] == "../repositories/crisbodnar--ndp"
     assert captured["workspace"] == str(tmp_path / "environment")
     assert "当前任务" in captured["prompt"]
+    assert "期望的构建上下文" in captured["prompt"]
+    assert "../repositories/crisbodnar--ndp" in captured["prompt"]
+
+
+
+
+def test_plan_environment_sets_repository_relative_build_context(
+    tmp_path: Path,
+) -> None:
+    job_root = tmp_path / "job"
+    environment_dir = job_root / "workspace" / "environment"
+    repository_dir = job_root / "repositories" / "crisbodnar--ndp"
+
+    def fake_runner(prompt: str, workspace: Path, session_id: str) -> str:
+        assert "../../repositories/crisbodnar--ndp" in prompt
+        (workspace / "Dockerfile").write_text(
+            "FROM python:3.8.5-slim\nCOPY requirements.txt ./\n",
+            encoding="utf-8",
+        )
+        return json.dumps(
+            {
+                "base_image": "python:3.8.5-slim",
+                "workdir": "/workspace/ndp",
+                "build_context": ".",
+                "smoke_commands": ["python -V"],
+            }
+        )
+
+    agent = PaperAnalysisAgent(job_root=tmp_path, runner=fake_runner)
+    environment_plan = agent.plan_environment(
+        reproduction_plan=_reproduction_plan(),
+        repository_path=repository_dir,
+        repository_inspection=RepoInspectionResult(
+            repo_url="https://github.com/crisbodnar/ndp"
+        ),
+        output_dir=environment_dir,
+    )
+
+    assert environment_plan.build_context == (
+        "../../repositories/crisbodnar--ndp"
+    )
+    saved = json.loads(
+        (environment_dir / "environment_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["build_context"] == (
+        "../../repositories/crisbodnar--ndp"
+    )
 
 
 def test_plan_environment_requires_dockerfile(tmp_path: Path) -> None:

@@ -65,13 +65,13 @@ docker pull hello-world
 Settings → Resources → Proxies → Manual proxy configuration
 ```
 
-HTTP 和 HTTPS 代理填写本机实际可用的地址，例如：
+HTTP 和 HTTPS 代理填写本机代理客户端实际提供的地址，例如：
 
 ```text
-http://127.0.0.1:7897
+http://127.0.0.1:<你的代理端口>
 ```
 
-端口以本机代理客户端为准。点击 `Apply & restart` 后验证：
+端口以本机代理客户端为准，不要直接照抄示例端口。点击 `Apply & restart` 后验证：
 
 ```powershell
 docker pull hello-world
@@ -115,8 +115,8 @@ $env:PAPER2RUN_DOCKER_BIN = $dockerPath
 如果可执行文件不在 PATH，直接填写自己的实际路径，例如：
 
 ```powershell
-$env:PAPER2RUN_GIT_BIN = "D:\Git\cmd\git.exe"
-$env:PAPER2RUN_DOCKER_BIN = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
+$env:PAPER2RUN_GIT_BIN = "你的Git安装目录\cmd\git.exe"
+$env:PAPER2RUN_DOCKER_BIN = "你的Docker安装目录\resources\bin\docker.exe"
 ```
 
 需要永久保存到当前 Windows 用户时，执行：
@@ -143,7 +143,7 @@ $env:PAPER2RUN_DOCKER_BIN = "C:\Program Files\Docker\Docker\resources\bin\docker
 如果 Docker 不在 PATH，也可以手动查找：
 
 ```powershell
-Get-ChildItem "C:\Program Files\Docker" -Recurse -Filter docker.exe -ErrorAction SilentlyContinue |
+Get-ChildItem "$env:ProgramFiles\Docker" -Recurse -Filter docker.exe -ErrorAction SilentlyContinue |
     Select-Object -ExpandProperty FullName
 ```
 
@@ -164,11 +164,18 @@ Get-ChildItem "C:\Program Files\Docker" -Recurse -Filter docker.exe -ErrorAction
 
 | 配置项 | 默认路径/值 | 环境变量 |
 | --- | --- | --- |
-| Node | `artifacts/dsh-runtime/node/node.exe` | `PAPER2RUN_NODE_BIN` |
-| DSH | `artifacts/dsh-runtime/node_modules/.bin/dsh.cmd` | `PAPER2RUN_DSH_BIN` |
+| Node | Windows: `artifacts/dsh-runtime/node/node.exe`；Linux/macOS: `artifacts/dsh-runtime/node/bin/node` | `PAPER2RUN_NODE_BIN` |
+| DSH | Windows: `artifacts/dsh-runtime/node_modules/.bin/dsh.cmd`；Linux/macOS: `artifacts/dsh-runtime/node_modules/.bin/dsh` | `PAPER2RUN_DSH_BIN` |
 | DSH 凭据目录 | `artifacts/dsh-home-sdk` | `PAPER2RUN_DSH_HOME` |
-| Git | `git` | `PAPER2RUN_GIT_BIN` |
-| Docker | Windows: `C:\Program Files\Docker\Docker\resources\bin\docker.exe` | `PAPER2RUN_DOCKER_BIN` |
+| DSH Provider | `deepseek-official` | `PAPER2RUN_DSH_PROVIDER` |
+| DSH 模型 | `deepseek-v4-flash` | `PAPER2RUN_DSH_MODEL` 或 `--model` |
+| DSH Profile | `sdk` | `PAPER2RUN_DSH_PROFILE` |
+| Git | `git`（PATH 中） | `PAPER2RUN_GIT_BIN` |
+| Docker | PATH 中 `docker`；Windows 找不到时回退到 `$env:ProgramFiles\Docker\Docker\resources\bin\docker.exe` | `PAPER2RUN_DOCKER_BIN` |
+| GitHub API | `https://api.github.com` | `PAPER2RUN_GITHUB_API_URL` |
+| GitHub Token | 不写入仓库 | `GITHUB_TOKEN` |
+
+Docker CLI 上下文默认读取 `DOCKER_CONFIG`（未设置时使用 `~/.docker`）；Paper2Run 只复制上下文元数据，不复制登录凭据。
 
 DSH 启动时会自动把项目 Node 目录注入子进程 PATH，不依赖系统 PATH 或 Codex 注入的 Node。
 
@@ -365,7 +372,7 @@ refs:
 .\.venv\Scripts\python.exe scripts\run_paper.py --help
 ```
 
-命令会依次完成论文抽取、仓库发现与获取、仓库检查、参数比较和报告生成；启用后会继续生成复现计划与环境方案，并运行受控的环境构建 Agent。环境构建会读取 `environment_plan.json` 中的 `build_context`，使用仓库根目录作为 Docker 构建上下文，并通过 `--file` 指定环境目录中的 `Dockerfile`。
+命令会依次完成论文抽取、仓库发现与获取、仓库检查、参数比较和报告生成；启用后会继续生成复现计划与环境方案，并运行受控的环境构建 Agent。环境构建会读取 `environment_plan.json` 中的 `build_context`；生成环境计划时会自动将其校正为相对于环境目录、指向仓库根目录的路径，并通过 `--file` 指定环境目录中的 `Dockerfile`。
 
 候选仓库排序会综合考虑论文标题相似度、官方实现声明、作者匹配和显式 URL 证据；论文脚注中的低相关数据或工具仓库不会仅凭显式 URL 压过匹配度更高的代码仓库。
 
@@ -384,8 +391,8 @@ refs:
 
 在交互式终端中还有两个人工确认节点：
 
-1. **仓库选择确认**：自动发现候选仓库后、克隆之前显示前 10 个候选及其状态和置信度。输入 `y` 使用推荐仓库，输入编号选择其他候选，输入 `n` 停止。
-2. **复现计划确认**：DSH 会把所有可复现候选实验写入 `experiment_candidates`，按推荐度从高到低排序，并在命令行显示编号、推荐度、实验名、数据集、模型、指标和推荐理由。输入 `y` 选择第 1 个推荐实验，输入编号选择其他候选，输入 `n` 停止，或直接输入修改意见；系统会把上一版计划和意见交回 DSH 重新生成，最多修订 3 次。选择结果会更新 `reproduction_plan.json` 中的 `selected_experiment_id` 和顶层实验字段。
+1. **仓库选择确认**：自动发现候选仓库后、克隆之前显示前 10 个候选及其状态和置信度。即使 DSH 从论文中识别到了仓库地址，也仍会进入确认；只有显式传入 `--repo-url` 才跳过。输入 `y` 使用推荐仓库，输入编号选择其他候选，输入 `n` 停止。
+2. **复现计划确认**：DSH 会把所有可复现候选实验写入 `experiment_candidates`，按推荐度从高到低排序。命令行默认只显示简洁的一行候选列表（编号、推荐度和实验名）。输入编号只查看该候选详情（数据集、数据准备、模型、配置、论文指标与证据、推荐理由和风险），不会直接确认；输入 `b` 返回候选列表，输入 `y` 在列表页确认第 1 个推荐实验、在详情页确认当前查看的实验，输入 `n` 停止，或直接输入修改意见；系统会把上一版计划和意见交回 DSH 重新生成，最多修订 3 次。选择结果会更新 `reproduction_plan.json` 中的 `selected_experiment_id` 和顶层实验字段。
 
 ### 非交互模式
 
@@ -469,7 +476,7 @@ artifacts/dsh-workspace/jobs/<job_id>/
 当前预期：
 
 ```text
-132 passed
+140 passed
 ```
 
 测试覆盖数据模型、PDF 解析、Prompt 安全、DSH Agent、流水线接口、仓库检查、报告生成、数据集准备、实验规格转换和 CLI 串联。仓库发现模块目前通过真实 GitHub 获取和克隆冒烟测试验证。
@@ -484,7 +491,7 @@ artifacts/dsh-workspace/jobs/<job_id>/
 - 发现 16 个入口脚本和 20 条运行命令
 - 生成 32 项论文与仓库参数对照
 - 成功输出 `result.json`、`report.md` 和 `report.docx`
-- 完整测试 132 项通过
+- 完整测试 140 项通过
 
 旧版比较器曾将 32 项 RTLScout 参数全部标记为仓库缺失；当前版本已增加 `run_commands`、argparse 默认值、源码局部变量和中文参数名映射，并将“仓库存在但未解析”与“仓库缺失”分开显示，最新对照结果以重新运行后的报告为准。
 

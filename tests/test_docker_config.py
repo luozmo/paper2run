@@ -38,3 +38,22 @@ def test_prepare_workspace_docker_config_excludes_credentials(
     assert "secret" not in (destination / "config.json").read_text(
         encoding="utf-8"
     )
+
+
+def test_prepare_workspace_docker_config_uses_docker_config_env(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "custom-docker"
+    source.mkdir()
+    (source / "config.json").write_text(
+        json.dumps({"currentContext": "custom-context"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DOCKER_CONFIG", str(source))
+
+    destination = prepare_workspace_docker_config(tmp_path / "environment")
+
+    assert json.loads(
+        (destination / "config.json").read_text(encoding="utf-8")
+    ) == {"currentContext": "custom-context"}

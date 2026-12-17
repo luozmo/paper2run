@@ -59,7 +59,10 @@ if ($git) {
     Write-Warning "Git was not found. Install Git before repository discovery."
 }
 
-$dockerCandidates = @("docker.exe", "C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+$dockerCandidates = @("docker.exe")
+if ($env:ProgramFiles) {
+    $dockerCandidates += (Join-Path $env:ProgramFiles "Docker\Docker\resources\bin\docker.exe")
+}
 $docker = $null
 foreach ($candidate in $dockerCandidates) {
     $cmd = Get-Command $candidate -ErrorAction SilentlyContinue

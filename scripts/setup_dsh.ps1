@@ -56,10 +56,14 @@ if ($NodePath) {
 }
 
 if (-not (Test-Path -LiteralPath $ProjectNode)) {
-    $systemNode = Resolve-Executable "node.exe" @(
-        "C:\Program Files\nodejs\node.exe",
-        (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe")
-    )
+    $nodeCandidates = @()
+    if ($env:ProgramFiles) {
+        $nodeCandidates += (Join-Path $env:ProgramFiles "nodejs\node.exe")
+    }
+    if ($env:LOCALAPPDATA) {
+        $nodeCandidates += (Join-Path $env:LOCALAPPDATA "Programs\nodejs\node.exe")
+    }
+    $systemNode = Resolve-Executable "node.exe" $nodeCandidates
     if ($systemNode) {
         Write-Step "Copying system Node runtime"
         Copy-NodeRuntime -SourceNode $systemNode -DestinationDir $NodeInstallDir

@@ -7,11 +7,39 @@ DeepSeek credentials are loaded by DSH from its DSH_HOME.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 JOBS_DIR = ARTIFACTS_DIR / "dsh-workspace" / "jobs"
+
+
+def _env_path(name: str, default: Path) -> Path:
+    raw_value = os.getenv(name)
+    value = raw_value if raw_value else default
+    return Path(value).expanduser().resolve()
+
+
+def _discover_docker_bin() -> str:
+    in_path = shutil.which("docker")
+    if in_path:
+        return in_path
+    if os.name == "nt":
+        program_files = os.getenv("ProgramFiles")
+        if program_files:
+            candidate = (
+                Path(program_files)
+                / "Docker"
+                / "Docker"
+                / "resources"
+                / "bin"
+                / "docker.exe"
+            )
+            if candidate.is_file():
+                return str(candidate)
+    return "docker"
+
 
 DEFAULT_DSH_BIN = (
     ARTIFACTS_DIR
@@ -21,9 +49,7 @@ DEFAULT_DSH_BIN = (
     / ("dsh.cmd" if os.name == "nt" else "dsh")
 )
 
-DSH_BIN = Path(
-    os.getenv("PAPER2RUN_DSH_BIN", str(DEFAULT_DSH_BIN))
-).expanduser().resolve()
+DSH_BIN = _env_path("PAPER2RUN_DSH_BIN", DEFAULT_DSH_BIN)
 
 DEFAULT_NODE_DIR = ARTIFACTS_DIR / "dsh-runtime" / "node"
 DEFAULT_NODE_BIN = (
@@ -31,20 +57,18 @@ DEFAULT_NODE_BIN = (
     if os.name == "nt"
     else DEFAULT_NODE_DIR / "bin" / "node"
 )
-NODE_BIN = Path(
-    os.getenv("PAPER2RUN_NODE_BIN", str(DEFAULT_NODE_BIN))
-).expanduser().resolve()
+NODE_BIN = _env_path("PAPER2RUN_NODE_BIN", DEFAULT_NODE_BIN)
 
-DSH_HOME = Path(
-    os.getenv(
-        "PAPER2RUN_DSH_HOME",
-        str(ARTIFACTS_DIR / "dsh-home-sdk"),
-    )
-).expanduser().resolve()
+DSH_HOME = _env_path(
+    "PAPER2RUN_DSH_HOME",
+    ARTIFACTS_DIR / "dsh-home-sdk",
+)
 
-DSH_PROVIDER = os.getenv("PAPER2RUN_DSH_PROVIDER", "deepseek-official")
-DSH_MODEL = os.getenv("PAPER2RUN_DSH_MODEL", "deepseek-v4-flash")
-DSH_PROFILE = os.getenv("PAPER2RUN_DSH_PROFILE", "sdk")
+DSH_PROVIDER = (
+    os.getenv("PAPER2RUN_DSH_PROVIDER") or "deepseek-official"
+)
+DSH_MODEL = os.getenv("PAPER2RUN_DSH_MODEL") or "deepseek-v4-flash"
+DSH_PROFILE = os.getenv("PAPER2RUN_DSH_PROFILE") or "sdk"
 DSH_MAX_TOKENS = int(os.getenv("PAPER2RUN_DSH_MAX_TOKENS", "32768"))
 
 REQUEST_TIMEOUT_SECONDS = float(
@@ -52,14 +76,12 @@ REQUEST_TIMEOUT_SECONDS = float(
 )
 
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
-GITHUB_API_URL = "https://api.github.com"
-GIT_BIN = os.getenv("PAPER2RUN_GIT_BIN", "git")
-DEFAULT_DOCKER_BIN = (
-    r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"
-    if os.name == "nt"
-    else "docker"
+GITHUB_API_URL = (
+    os.getenv("PAPER2RUN_GITHUB_API_URL") or "https://api.github.com"
 )
-DOCKER_BIN = os.getenv("PAPER2RUN_DOCKER_BIN", DEFAULT_DOCKER_BIN)
+GIT_BIN = os.getenv("PAPER2RUN_GIT_BIN") or "git"
+DEFAULT_DOCKER_BIN = _discover_docker_bin()
+DOCKER_BIN = os.getenv("PAPER2RUN_DOCKER_BIN") or DEFAULT_DOCKER_BIN
 
 
 def ensure_runtime_directories() -> None:
