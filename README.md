@@ -716,9 +716,20 @@ git rebase origin/main
 
 # 四、待完成工作
 
-1. 完善 `ExperimentSpecBuilder` 的实验命令筛选：结合 `RepoInspectionResult.run_commands` 和所选实验配置补齐 `experiment_command`。
-2. 实现 `SandboxRunner`：受控 `docker run`、挂载限制、超时、日志和退出码收集。
-3. 执行 Smoke Test 和最小实验，串通 `ReproductionWorkflow`。
-4. 实现 `MetricExtractor` 和 `ReproductionEvaluator`，完成论文指标比较和判定。
-5. 实现 `ReproductionReportRenderer`，输出复现结果 JSON/Markdown 报告。
-6. 增加运行时失败后的 Agent 诊断循环、多论文评测集和图形界面。
+## 1. 实验执行链路
+
+- 完善 `ExperimentSpecBuilder` 的实验命令筛选：结合 `RepoInspectionResult.run_commands` 和所选实验配置补齐 `experiment_command`。
+- 实现 `SandboxRunner`：受控 `docker run`、挂载限制、超时、日志和退出码收集。
+- 执行 Smoke Test 和最小实验，串通 `ReproductionWorkflow`。
+- 增加运行时失败后的 Agent 诊断循环，处理环境或实验失败后的自动诊断与修复。
+
+## 2. 指标比较、判定与复现报告
+
+- 实现 `MetricExtractor`：从实验输出或日志中提取要比较的本地指标。
+- 实现 `ReproductionEvaluator`：按容差比较本地指标与论文目标，给出复现判定。
+- 实现 `ReproductionReportRenderer`：输出复现结果 JSON、Markdown 报告和论文/本地结果对比报告。
+
+## 3. 图形界面与评测
+
+- 实现图形界面，用于论文上传、计划确认、运行进度查看和结果浏览。
+- 构建多论文评测集，评估仓库发现、数据集计划、实验执行、指标提取和复现判定的准确性与稳定性。
