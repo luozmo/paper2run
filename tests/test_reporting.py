@@ -58,13 +58,13 @@ def test_complete_analysis_preserves_conflicts_and_context_in_both_documents(tmp
         dependencies=[DependencyInfo(name="torch", version="1.0", scope="training", source=source)],
         repo_inspection=RepoInspectionResult(repo_url="https://example.org/inspected", readme_path="README.md", structure_summary="src 包含训练实现", manifests=[RepoManifest(path="requirements.txt", kind="requirements", evidence=source)], dependencies=[DependencyInfo(name="torch", version="2.0", source=source)], entry_points=[RepositoryEntryPoint(path="src/train.py", command="python src/train.py\n--epochs 20")], run_commands=["python evaluate.py"], warnings=["仓库检查警告"]),
         experiment_parameters=[ExperimentParameter(name=c, value="值-" + c, category=c) for c in ["dataset", "model", "framework", "hardware", "training", "evaluation"]],
-        experiment_comparison=ExperimentComparison(items=[ExperimentComparisonItem(name=s, paper_value="论文-" + s, repo_value="仓库-" + s, status=s, notes="说明-" + s) for s in ["match", "mismatch", "missing_in_repository", "missing_in_paper", "unknown"]], missing_items=[MissingItem(field="seed", description="随机种子待补", reason="上游未找到")], warnings=["对照警告"]),
+        experiment_comparison=ExperimentComparison(items=[ExperimentComparisonItem(name=s, paper_value="论文-" + s, repo_value="仓库-" + s, status=s, notes="说明-" + s) for s in ["match", "mismatch", "present_but_unparsed", "missing_in_repository", "missing_in_paper", "unknown"]], missing_items=[MissingItem(field="seed", description="随机种子待补", reason="上游未找到")], unparsed_items=[MissingItem(field="seed_parse", description="随机种子待解析", reason="静态解析未识别")], warnings=["对照警告"]),
         missing_items=[MissingItem(field="license", description="许可待补")], warnings=["报告警告"])
     paths = PaperReportRenderer().render(report, tmp_path)
     doc = Document(paths[1])
     word = "\n".join([p.text for p in doc.paragraphs] + [c.text for t in doc.tables for r in t.rows for c in r.cells])
     md = paths[0].read_text(encoding="utf-8")
-    for value in ["未找到", "https://example.org/selected", "https://example.org/candidate", "可能官方", "作者线索", "汇总依赖", "仓库检查依赖", "1.0", "2.0", "训练", "src 包含训练实现", "requirements.txt", "README.md", "src/train.py", "python evaluate.py", "一致", "不一致", "仓库缺失", "论文缺失", "无法确认", "说明-mismatch", "随机种子待补", "上游未找到", "许可待补", "仓库检查警告", "对照警告", "报告警告", "值-dataset", "值-model", "值-framework", "值-hardware", "值-training", "值-evaluation"]:
+    for value in ["未找到", "https://example.org/selected", "https://example.org/candidate", "可能官方", "作者线索", "汇总依赖", "仓库检查依赖", "1.0", "2.0", "训练", "src 包含训练实现", "requirements.txt", "README.md", "src/train.py", "python evaluate.py", "一致", "不一致", "仓库存在但未解析", "仓库缺失", "论文缺失", "无法确认", "说明-mismatch", "随机种子待补", "上游未找到", "随机种子待解析", "静态解析未识别", "参数对照未解析项", "许可待补", "仓库检查警告", "对照警告", "报告警告", "值-dataset", "值-model", "值-framework", "值-hardware", "值-training", "值-evaluation"]:
         assert value in md and value in word, value
     assert doc.tables
     assert "python src/train.py\n--epochs 20" in word

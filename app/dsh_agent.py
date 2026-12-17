@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from collections.abc import Callable
@@ -20,10 +21,15 @@ from app.config import (
     DSH_PROFILE,
     DSH_PROVIDER,
     JOBS_DIR,
+    NODE_BIN,
 )
-from app.models import PaperReport
+from app.models import PaperReport, RepoInspectionResult
 from app.pdf_loader import load_pdf
 from app.prompt_loader import PromptLoader
+from app.reproduction.models import (
+    EnvironmentPlan,
+    ReproductionPlan,
+)
 
 Runner = Callable[[str, Path, str], str]
 SAFE_JOB_ID = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -57,6 +63,7 @@ class PaperAnalysisAgent:
         job_root: Path = JOBS_DIR,
         prompt_loader: PromptLoader | None = None,
         runner: Runner | None = None,
+        node_bin: Path = NODE_BIN,
     ) -> None:
         self.model = model
         self.provider = provider
@@ -65,6 +72,7 @@ class PaperAnalysisAgent:
         self.dsh_home = Path(dsh_home).resolve()
         self.max_tokens = max_tokens
         self.job_root = Path(job_root).resolve()
+        self.node_bin = Path(node_bin).resolve()
         self.prompt_loader = prompt_loader or PromptLoader()
         self._runner = runner or self._run_dsh
 
@@ -132,8 +140,27 @@ class PaperAnalysisAgent:
             workspace=workspace,
         )
 
-    def _run_dsh(self, prompt: str, workspace: Path, session_id: str) -> str:
+    def _run_dsh(
+        self,
+        prompt: str,
+        workspace: Path,
+        session_id: str,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> str:
         """Execute one prompt through the configured DSH profile."""
+        if not self.node_bin.is_file():
+            raise DshAgentError(
+                f"Configured Node runtime not found: {self.node_bin}. "
+                "Run scripts/setup_runtime.ps1 or set "
+                "PAPER2RUN_NODE_BIN."
+            )
+        env = dict(env_overrides or {})
+        env["PATH"] = (
+            str(self.node_bin.parent)
+            + os.pathsep
+            + env.get("PATH", os.environ.get("PATH", ""))
+        )
         with DeepSeekHarness(
             provider=self.provider,
             model=self.model,
@@ -142,6 +169,7 @@ class PaperAnalysisAgent:
             dsh_home=str(self.dsh_home),
             dsh_bin=str(self.dsh_bin),
             profile=self.profile,
+            env=env,
         ) as harness:
             result = harness.run(prompt, session_id=session_id)
 
@@ -154,6 +182,117 @@ class PaperAnalysisAgent:
             raise DshAgentError("DSH returned an empty response")
 
         return result.final_response
+
+    def plan_reproduction(
+        self,
+        *,
+        paper_report: PaperReport,
+        paper_text: str,
+        repository_path: Path,
+        repository_inspection: RepoInspectionResult,
+        output_dir: Path,
+        session_id: str | None = None,
+        human_feedback: str | None = None,
+        previous_plan: ReproductionPlan | None = None,
+    ) -> ReproductionPlan:
+        """Ask the DSH agent to produce a machine-readable reproduction plan."""
+        output_dir = Path(output_dir).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        prompt = self.prompt_loader.render_task(
+            "plan_reproduction",
+            paper_report=paper_report.model_dump(mode="json"),
+            paper_text=paper_text,
+            repository_path=str(repository_path),
+            repository_inspection=repository_inspection.model_dump(
+                mode="json"
+            ),
+            human_feedback=human_feedback or "无",
+            previous_plan=(
+                previous_plan.model_dump(mode="json")
+                if previous_plan is not None
+                else None
+            ),
+            output_schema=ReproductionPlan.model_json_schema(),
+        )
+        (output_dir / "prompt.md").write_text(
+            prompt,
+            encoding="utf-8",
+        )
+
+        response = self._runner(
+            prompt,
+            output_dir,
+            session_id or f"plan-{uuid.uuid4().hex[:12]}",
+        )
+        payload = extract_json_object(response)
+        plan = ReproductionPlan.model_validate(payload)
+
+        (output_dir / "reproduction_plan.json").write_text(
+            plan.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        return plan
+
+    def plan_environment(
+        self,
+        *,
+        reproduction_plan: ReproductionPlan,
+        repository_path: Path,
+        repository_inspection: RepoInspectionResult,
+        output_dir: Path,
+        session_id: str | None = None,
+    ) -> EnvironmentPlan:
+        """Ask the DSH agent to write a Dockerfile and environment plan."""
+        output_dir = Path(output_dir).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        prompt = self.prompt_loader.render_task(
+            "plan_environment",
+            reproduction_plan=reproduction_plan.model_dump(mode="json"),
+            repository_path=str(repository_path),
+            repository_inspection=repository_inspection.model_dump(
+                mode="json"
+            ),
+            output_schema=EnvironmentPlan.model_json_schema(),
+        )
+        (output_dir / "prompt.md").write_text(
+            prompt,
+            encoding="utf-8",
+        )
+
+        response = self._runner(
+            prompt,
+            output_dir,
+            session_id or f"env-plan-{uuid.uuid4().hex[:12]}",
+        )
+        payload = extract_json_object(response)
+        environment_plan = EnvironmentPlan.model_validate(payload)
+
+        dockerfile = output_dir / "Dockerfile"
+        if not dockerfile.is_file():
+            raise DshAgentError(
+                "DSH did not create Dockerfile in the environment workspace"
+            )
+
+        (output_dir / "environment_plan.json").write_text(
+            environment_plan.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        return environment_plan
+
+    def run_agent_turn(
+        self,
+        prompt: str,
+        workspace: Path,
+        session_id: str | None = None,
+    ) -> str:
+        """Run one DSH turn for an orchestrator-managed tool loop."""
+        return self._runner(
+            prompt,
+            Path(workspace),
+            session_id or f"agent-{uuid.uuid4().hex[:12]}",
+        )
 
     @staticmethod
     def _validate_job_id(job_id: str) -> None:

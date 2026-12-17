@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -49,6 +50,7 @@ class ManifestKind(str, Enum):
 class ComparisonStatus(str, Enum):
     MATCH = "match"
     MISMATCH = "mismatch"
+    PRESENT_BUT_UNPARSED = "present_but_unparsed"
     MISSING_IN_REPOSITORY = "missing_in_repository"
     MISSING_IN_PAPER = "missing_in_paper"
     UNKNOWN = "unknown"
@@ -145,6 +147,20 @@ class RepositoryEntryPoint(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
+class RepositoryParameter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    value: str | None = None
+    origin: Literal[
+        "argparse",
+        "assignment",
+        "call_argument",
+    ] = "assignment"
+    source: Evidence
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+
+
 class RepoInspectionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -154,6 +170,7 @@ class RepoInspectionResult(BaseModel):
     dependencies: list[DependencyInfo] = Field(default_factory=list)
     entry_points: list[RepositoryEntryPoint] = Field(default_factory=list)
     run_commands: list[str] = Field(default_factory=list)
+    parameters: list[RepositoryParameter] = Field(default_factory=list)
     structure_summary: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -175,6 +192,7 @@ class ExperimentComparison(BaseModel):
 
     items: list[ExperimentComparisonItem] = Field(default_factory=list)
     missing_items: list[MissingItem] = Field(default_factory=list)
+    unparsed_items: list[MissingItem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     generated_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)

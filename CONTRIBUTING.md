@@ -2,43 +2,42 @@
 
 ## 一、模块边界
 
-| 模块 | 目录 | 负责人 |
+| 模块 | 目录 | 负责内容 |
 | --- | --- | --- |
-| 共享契约与流程集成 | `app/models.py`、`app/interfaces.py`、`app/pipeline/` | 集成负责人 |
-| 仓库发现 | `app/repo_discovery/` | 仓库发现负责人 |
-| 仓库检查 | `app/repo_inspection/` | 仓库检查负责人 |
-| 报告生成 | `app/reporting/` | 报告生成负责人 |
+| 共享契约与流程集成 | `app/models.py`、`app/interfaces.py`、`app/approval.py`、`app/progress.py`、`app/pipeline/`、`app/reproduction/models.py`、`app/reproduction/workflow.py`、`scripts/run_paper.py` | 共享模型、Protocol、人工确认、插件装配和流水线集成 |
+| 仓库发现 | `app/repo_discovery/` | GitHub 检索、仓库获取、候选排序和官方状态判断 |
+| 仓库检查 | `app/repo_inspection/` | 依赖、入口、运行命令、源码参数解析和实验条件比较 |
+| 复现环境 | `app/reproduction/agent.py`、`builder.py`、`preflight.py`、`docker_config.py`、`verifier.py` | 基础镜像预检、Dockerfile 修复 Agent、Docker 构建和验证 |
+| 数据准备 | `app/reproduction/dataset.py`（待实现） | `DatasetProvider` 实现：获取、校验和放置数据集 |
+| 沙箱执行 | `app/reproduction/runner.py`（待实现） | `SandboxRunner` 实现：受控执行 Smoke Test 和实验命令 |
+| 指标与判定 | `app/reproduction/metrics.py`、`evaluator.py`（待实现） | `MetricExtractor` 与 `ReproductionEvaluator` 实现 |
+| 命令规格 | `app/reproduction/spec_builder.py`（待实现） | `ExperimentSpecBuilder` 实现：把计划转换为可执行 `ExperimentSpec` |
+| 报告生成 | `app/reporting/` | 分析报告和复现结果报告渲染 |
 
 每个人只修改自己负责的目录。跨目录修改必须先沟通，由对应负责人完成。
 
 ## 二、共享文件单写者规则
 
-以下文件只能由集成负责人修改：
+以下文件由集成负责人统一定义和维护：
 
 - `app/models.py`
-- `app/config.py`
 - `app/interfaces.py`
+- `app/approval.py`
+- `app/progress.py`
 - `app/pipeline/`
+- `app/reproduction/models.py`
+- `app/reproduction/workflow.py`
 - `scripts/run_paper.py`
+- `app/prompts/`
 - `pyproject.toml`
 - `.github/`
-- 根目录 `README.md`
+- 根目录 `README.md`、`CONTRIBUTING.md`
 
-其他成员需要增加模型字段、依赖或接口时，先提交 Issue 或说明，由集成负责人先修改契约。
+其他成员需要增加模型字段、依赖、Prompt 或接口时，先提交 Issue，或在协作群中说明需求，由集成负责人先修改共享契约并合并，之后成员再同步最新 `main`。
 
 ## 三、分支和 PR
 
-分支命名：
-
-```text
-feat/repo-discovery
-feat/repo-inspection
-feat/reporting
-fix/<简短问题名>
-docs/<文档主题>
-```
-
-开发流程：
+成员模块开发从最新的 `main` 创建独立分支：
 
 ```powershell
 git switch main
@@ -46,16 +45,33 @@ git pull origin main
 git switch -c feat/<模块名>
 ```
 
-完成一个可以独立评审的小功能后提交 PR。PR 合并前需要：
+推荐分支名：
+
+```text
+feat/repo-discovery
+feat/repo-inspection
+feat/reproduction-workflow
+feat/experiment-spec-builder
+feat/experiment-runner
+feat/metrics-evaluator
+fix/<简短问题名>
+docs/<文档主题>
+```
+
+完成一个可以独立评审的小功能后提交 Pull Request。PR 合并前需要：
 
 1. 至少一位成员 Review；
 2. GitHub Actions 测试通过；
-3. 只包含当前模块的修改；
-4. 不提交 `.venv/`、`artifacts/`、API Key 和测试运行产物。
+3. 只包含当前模块相关修改；
+4. 不提交 `.venv/`、`artifacts/`、API Key、模型凭据和测试运行产物。
 
-## 四、跨模块接口
+集成负责人可以在本地测试通过后直接合并集成里程碑到 `main`，但成员功能模块仍建议走分支和 PR。
 
-模块之间只通过 `app/interfaces.py` 中的接口和 `app/models.py` 中的 Pydantic 模型交互：
+## 四、共享接口
+
+模块之间只通过 `app/interfaces.py` 中的 Protocol 和 Pydantic 模型交互，不直接导入另一个业务模块的内部文件。
+
+现有接口：
 
 ```text
 RepoDiscoveryService
@@ -68,11 +84,60 @@ RepoInspectionService
 
 ReportRenderer
   → list[Path]
+
+ExperimentSpecBuilder
+  → ExperimentSpec
+
+DatasetProvider
+  → DatasetResult
+
+SandboxRunner
+  → RunResult
+
+MetricExtractor
+  → MetricObservation
+
+ReproductionEvaluator
+  → ReproductionVerdict
+
+ReproductionReportRenderer
+  → list[Path]
 ```
 
-模块内部文件不能被其他模块直接导入。唯一例外是 `app/pipeline/`，它负责组合各模块。
+模型位置：
 
-## 五、测试要求
+- 核心论文、仓库、报告模型：`app/models.py`
+- 复现计划、环境、运行和结果模型：`app/reproduction/models.py`
+- 审批和取消模型：`app/approval.py`
+
+## 五、实验模块接入方式
+
+实验执行主流程在 `app/reproduction/workflow.py` 中，通过 `ReproductionModules` 显式注入模块：
+
+```python
+ReproductionModules(
+    spec_builder=MyExperimentSpecBuilder(),
+    dataset=MyDatasetProvider(),
+    runner=MySandboxRunner(),
+    metric_extractor=MyMetricExtractor(),
+    evaluator=MyReproductionEvaluator(),
+    report_renderer=MyReproductionReportRenderer(),
+)
+```
+
+装配入口是 `scripts/run_paper.py` 中的 `_build_reproduction_modules()`。接入步骤：
+
+1. 在自己的模块文件中实现 `app/interfaces.py` 中对应的 Protocol；
+2. 使用 `app/reproduction/models.py` 中已有的输入输出模型，不另建重复模型；
+3. 编写正常输入、缺失数据和异常输入测试，使用 fake 模块，不依赖真实 GitHub、DSH、Docker 或 API Key；
+4. 在 `_build_reproduction_modules()` 中注册实现；
+5. 运行 `--run-experiment` 验证阶段状态和 `workspace/reproduction/result.json`。
+
+未接入的模块返回 `not_configured`；阶段失败时，依赖它的后续阶段会标记为 `skipped`，不能伪造成功。
+
+`ExperimentSpecBuilder` 目前只定义了协议。它负责把 `ReproductionPlan`、`RepoInspectionResult.run_commands` 和 `EnvironmentPlan` 转换成 `ExperimentSpec`，但具体命令筛选和参数适配逻辑尚未实现。
+
+## 六、测试要求
 
 每个模块至少包含：
 
@@ -86,3 +151,15 @@ ReportRenderer
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+测试未通过时不要提交。
+
+## 七、文档同步
+
+以下文档需要和代码保持同步：
+
+- 用户安装、命令和输出说明：`README.md`
+- 模块分工、接口和协作流程：`CONTRIBUTING.md`
+- 影响其他成员的接口变更：在 PR 描述中明确说明。
+
+不要把生成报告、运行日志、测试临时目录或 `artifacts/` 中的内容提交到仓库。

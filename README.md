@@ -1,6 +1,6 @@
 # Paper2Run
 
-Paper2Run 是一个面向计算机学生的论文复现信息助手。输入论文 PDF 后，系统会使用 DeepSeek Harness（DSH）Agent 抽取论文信息，检索并获取 GitHub 仓库，解析依赖与运行入口，比较论文和仓库的实验条件，并生成经过 Pydantic 校验的 JSON、Markdown 和 Word 报告。
+Paper2Run 是一个面向计算机学生的论文复现信息助手。输入论文 PDF 后，系统会使用 DeepSeek Harness（DSH）Agent 抽取论文信息，检索并获取 GitHub 仓库，解析依赖与运行入口，比较论文和仓库的实验条件，生成经过 Pydantic 校验的 JSON、Markdown 和 Word 报告、复现计划与环境方案，并在受控 Docker 构建流程中提供进度回显、人工确认和可插拔的实验执行工作流接口。
 
 # 一、安装与使用
 
@@ -16,6 +16,7 @@ cd paper2run
 - Python 3.10+
 - Git
 - Node.js 24.9+
+- Docker Desktop
 - DeepSeek API Key
 - DeepSeek Harness SDK
 - GitHub 网络访问
@@ -24,7 +25,172 @@ cd paper2run
 
 当前开发环境为 Windows x64。
 
-## 3. 安装 Python 环境
+### 安装 Git 和 Docker Desktop（Windows）
+
+如果尚未安装，可以使用 WinGet：
+
+```powershell
+winget install -e --id Git.Git
+winget install -e --id Docker.DockerDesktop
+```
+
+也可以从官方页面安装：
+
+- Git：https://git-scm.com/downloads
+- Docker Desktop：https://www.docker.com/products/docker-desktop/
+
+安装完成后启动 Docker Desktop，并重新打开 PowerShell，验证：
+
+```powershell
+git --version
+docker --version
+docker info
+```
+
+`docker info` 能正常返回信息才表示 Docker Engine 已启动。
+
+### Docker 镜像拉取与网络配置
+
+不同网络环境可以选择以下方式之一：
+
+1. **Docker 可以直接访问 Docker Hub**：无需额外配置，验证即可：
+
+```powershell
+docker pull hello-world
+```
+
+2. **通过本机代理访问外网**：在 Docker Desktop 中单独配置代理：
+
+```text
+Settings → Resources → Proxies → Manual proxy configuration
+```
+
+HTTP 和 HTTPS 代理填写本机实际可用的地址，例如：
+
+```text
+http://127.0.0.1:7897
+```
+
+端口以本机代理客户端为准。点击 `Apply & restart` 后验证：
+
+```powershell
+docker pull hello-world
+```
+
+如果 `127.0.0.1` 不可用，可以改为 `http://host.docker.internal:<端口>` 或本机局域网 IP。
+
+3. **使用可访问的 registry mirror**：在 Docker Desktop 的 `Settings → Docker Engine` 中配置，例如：
+
+```json
+{
+  "registry-mirrors": ["https://你的可达镜像源"]
+}
+```
+
+镜像源通常只解决基础镜像拉取；Dockerfile 中的 `pip install` 仍需要能访问 PyPI 或相应依赖源。
+
+4. **完全离线**：提前 `docker save` 基础镜像，再在目标机器 `docker load`，或者直接使用已经包含依赖的本地预构建镜像。
+
+环境构建前，Paper2Run 会先检查 `environment_plan.json` 指定的基础镜像：本地存在则直接继续；不存在则尝试 `docker pull`；仍然失败时，会把结果写入 `environment/preflight.json`，由环境 Agent 向用户给出配置代理、使用本地镜像、指定镜像或停止等选项，不再盲目重复构建。
+
+### 按本机实际路径配置 Git 和 Docker
+
+如果 Git 和 Docker 已在 PATH 中，可以直接取得实际路径：
+
+```powershell
+$gitPath = (Get-Command git.exe).Source
+$dockerPath = (Get-Command docker.exe).Source
+
+Write-Output "Git=$gitPath"
+Write-Output "Docker=$dockerPath"
+```
+
+为当前 PowerShell 窗口配置：
+
+```powershell
+$env:PAPER2RUN_GIT_BIN = $gitPath
+$env:PAPER2RUN_DOCKER_BIN = $dockerPath
+```
+
+如果可执行文件不在 PATH，直接填写自己的实际路径，例如：
+
+```powershell
+$env:PAPER2RUN_GIT_BIN = "D:\Git\cmd\git.exe"
+$env:PAPER2RUN_DOCKER_BIN = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
+```
+
+需要永久保存到当前 Windows 用户时，执行：
+
+```powershell
+[Environment]::SetEnvironmentVariable(
+    "PAPER2RUN_GIT_BIN",
+    $gitPath,
+    "User"
+)
+[Environment]::SetEnvironmentVariable(
+    "PAPER2RUN_DOCKER_BIN",
+    $dockerPath,
+    "User"
+)
+```
+
+设置后重新打开 PowerShell。验证 Paper2Run 读取到了这些路径：
+
+```powershell
+.\.venv\Scripts\python.exe -c "from app.config import GIT_BIN, DOCKER_BIN; print('Git:', GIT_BIN); print('Docker:', DOCKER_BIN)"
+```
+
+如果 Docker 不在 PATH，也可以手动查找：
+
+```powershell
+Get-ChildItem "C:\Program Files\Docker" -Recurse -Filter docker.exe -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty FullName
+```
+
+### Paper2Run 自身 Python 依赖
+
+| 依赖 | 要求 | 用途 |
+| --- | --- | --- |
+| `deepseek-harness-sdk` | `>=0.2.1rc2,<0.3` | 调用 DSH Agent |
+| `pydantic` | `>=2.12,<3` | 数据模型和校验 |
+| `PyMuPDF` | `>=1.24` | 读取论文 PDF |
+| `httpx` | `>=0.27` | GitHub API 请求 |
+| `python-docx` | `>=1.1` | 生成 Word 报告 |
+| `pytest` | `>=8.0` | 开发测试 |
+
+### 项目路径配置
+
+路径统一由 `app/config.py` 管理，可用环境变量覆盖：
+
+| 配置项 | 默认路径/值 | 环境变量 |
+| --- | --- | --- |
+| Node | `artifacts/dsh-runtime/node/node.exe` | `PAPER2RUN_NODE_BIN` |
+| DSH | `artifacts/dsh-runtime/node_modules/.bin/dsh.cmd` | `PAPER2RUN_DSH_BIN` |
+| DSH 凭据目录 | `artifacts/dsh-home-sdk` | `PAPER2RUN_DSH_HOME` |
+| Git | `git` | `PAPER2RUN_GIT_BIN` |
+| Docker | Windows: `C:\Program Files\Docker\Docker\resources\bin\docker.exe` | `PAPER2RUN_DOCKER_BIN` |
+
+DSH 启动时会自动把项目 Node 目录注入子进程 PATH，不依赖系统 PATH 或 Codex 注入的 Node。
+
+## 3. 准备项目运行环境
+
+### 3.1 一键安装（推荐）
+
+在项目根目录执行：
+
+```powershell
+.\scripts\setup_runtime.ps1
+```
+
+如果系统没有 Node，脚本会自动下载 Node.js 24.9 到项目内。已有 Node 时可以指定：
+
+```powershell
+.\scripts\setup_runtime.ps1 -NodePath "C:\path\to\node.exe"
+```
+
+脚本会创建 `.venv`（如果不存在）、安装 Python 依赖、配置项目本地 Node、安装 DSH，并检查 Git 和 Docker。之后无需激活虚拟环境，直接调用 `.\.venv\Scripts\python.exe`。
+
+### 3.2 手动安装 Python 环境
 
 Windows PowerShell：
 
@@ -57,12 +223,12 @@ DSH 仍在 Developer Preview 阶段。
 在项目根目录执行：
 
 ```powershell
-.\scripts\setup_dsh.ps1
+.\scripts\setup_dsh.ps1 -NodePath "C:\path\to\node.exe"
 ```
 
 脚本会自动完成：
 
-- 检查 Node.js 版本
+- 将 Node.js 24.9+ 配置到 `artifacts/dsh-runtime/node/`
 - 创建本地 DSH 目录
 - 查找 `pnpm`、`corepack` 或 `npx`
 - 安装 `@deepseek-ai/dsh@0.2.1-rc.5`
@@ -175,13 +341,61 @@ refs:
   --repo-url https://github.com/owner/repository
 ```
 
+生成复现计划、环境方案并执行环境构建：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py `
+  path\to\paper.pdf `
+  --job-id demo-paper-001 `
+  --build-environment
+```
+
+启用实验执行主流程：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py `
+  path\to\paper.pdf `
+  --job-id demo-paper-001 `
+  --run-experiment
+```
+
 查看帮助：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_paper.py --help
 ```
 
-命令会依次完成论文抽取、仓库发现与获取、仓库检查、参数比较和报告生成。最终 `PaperReport` JSON 输出到标准输出，Markdown 和 Word 文件路径输出到标准错误。
+命令会依次完成论文抽取、仓库发现与获取、仓库检查、参数比较和报告生成；启用后会继续生成复现计划与环境方案，并运行受控的环境构建 Agent。环境构建会读取 `environment_plan.json` 中的 `build_context`，使用仓库根目录作为 Docker 构建上下文，并通过 `--file` 指定环境目录中的 `Dockerfile`。
+
+候选仓库排序会综合考虑论文标题相似度、官方实现声明、作者匹配和显式 URL 证据；论文脚注中的低相关数据或工具仓库不会仅凭显式 URL 压过匹配度更高的代码仓库。
+
+默认会在标准错误实时回显关键阶段，完成后在标准输出打印简洁摘要，不再输出完整 JSON。完整运行记录保存在 `workspace/logs/cli.log`。需要机器可读结果时添加 `--json`：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py `
+  path\to\paper.pdf `
+  --job-id demo-paper-001 `
+  --json
+```
+
+使用 `--json` 时，标准输出只包含完整 `PaperReport` JSON，进度与错误仍输出到标准错误。
+
+启用环境构建后，环境 Agent 可以调用 `ask_human` 直接向用户提问。交互终端会显示 DSH 的问题并等待输入；用户的回复会交回下一轮 Agent 继续执行，输入 `/stop` 或直接回车可终止本次环境修复。非交互终端不会阻塞等待，而是暂停并输出待人工处理的问题。DSH 与用户的问答会记录在 `workspace/logs/cli.log` 和 `environment/agent_events.jsonl`。
+
+在交互式终端中还有两个人工确认节点：
+
+1. **仓库选择确认**：自动发现候选仓库后、克隆之前显示前 10 个候选及其状态和置信度。输入 `y` 使用推荐仓库，输入编号选择其他候选，输入 `n` 停止。
+2. **复现计划确认**：DSH 生成 `reproduction_plan.json` 后显示实验、数据集、论文指标、容差和主要步骤。输入 `y` 确认并继续，输入 `n` 停止，或直接输入修改意见；系统会把上一版计划和意见交回 DSH 重新生成，最多修订 3 次。
+
+非交互模式下为了保持自动化兼容，会使用推荐仓库和第一版复现计划，并在日志中记录；如果传入 `--repo-url`，则跳过仓库选择提示。
+
+启用 `--run-experiment` 后，环境构建成功会继续进入 `ReproductionWorkflow`，固定执行以下阶段：
+
+```text
+数据集准备 → Smoke Test → 最小实验 → 指标提取 → 论文指标判定 → 复现结果报告
+```
+
+各阶段通过 `ExperimentSpecBuilder`、`DatasetProvider`、`SandboxRunner`、`MetricExtractor`、`ReproductionEvaluator`、`ReproductionReportRenderer` 协议接入；当前尚未接入具体实现时，流程会把对应阶段标记为 `not_configured`，写入 `workspace/reproduction/result.json`，不会伪造成功结果。模块装配入口是 `scripts/run_paper.py` 中的 `_build_reproduction_modules()`。`ExperimentSpecBuilder` 目前只定义了协议，具体命令筛选逻辑尚未实现。
 
 未传入 `--repo-url` 时系统自动发现仓库；传入后使用指定仓库覆盖自动选择结果。同一个 `job_id` 下如果报告文件已存在，渲染器会拒绝覆盖，请使用新的任务 ID 或清理对应任务目录。
 
@@ -195,9 +409,13 @@ artifacts/dsh-workspace/jobs/<job_id>/
 │  ├─ paper_text.json
 │  ├─ prompt.md
 │  ├─ result.json
-│  └─ report/
-│     ├─ report.md
-│     └─ report.docx
+│  ├─ logs/
+│  │  └─ cli.log
+│  ├─ report/
+│  │  ├─ report.md
+│  │  └─ report.docx
+│  ├─ planning/、environment/            # 启用复现计划或环境构建时生成
+│  └─ reproduction/result.json          # 启用 --run-experiment 时生成
 └─ repositories/
    └─ owner--repo/
 ```
@@ -207,8 +425,10 @@ artifacts/dsh-workspace/jobs/<job_id>/
 | `paper_text.json`      | 按页提取的论文文本和 PDF 元数据           |
 | `prompt.md`            | 实际发送给 DSH 的完整中文 Prompt          |
 | `result.json`          | 包含仓库检查与参数比较的最终报告          |
+| `logs/cli.log`         | CLI 阶段进度、Agent 动作与输出路径记录     |
 | `report/report.md`     | Markdown 格式分析报告                     |
 | `report/report.docx`   | Word 格式分析报告                         |
+| `planning/`            | 复现计划与环境方案（按需生成）            |
 | `repositories/`        | 自动获取的仓库缓存，不提交 Git            |
 
 ## 7. 运行测试
@@ -220,7 +440,7 @@ artifacts/dsh-workspace/jobs/<job_id>/
 当前预期：
 
 ```text
-57 passed
+94 passed
 ```
 
 测试覆盖数据模型、PDF 解析、Prompt 安全、DSH Agent、流水线接口、仓库检查、报告生成和 CLI 串联。仓库发现模块目前通过真实 GitHub 获取和克隆冒烟测试验证。
@@ -235,9 +455,9 @@ artifacts/dsh-workspace/jobs/<job_id>/
 - 发现 16 个入口脚本和 20 条运行命令
 - 生成 32 项论文与仓库参数对照
 - 成功输出 `result.json`、`report.md` 和 `report.docx`
-- 完整测试 57 项通过
+- 完整测试 94 项通过
 
-当前 32 项参数均被标记为仓库缺失，说明静态依赖与命令匹配可用，但自由文本参数的语义匹配仍需继续增强。
+旧版比较器曾将 32 项 RTLScout 参数全部标记为仓库缺失；当前版本已增加 `run_commands`、argparse 默认值、源码局部变量和中文参数名映射，并将“仓库存在但未解析”与“仓库缺失”分开显示，最新对照结果以重新运行后的报告为准。
 
 # 二、项目与文件说明
 
@@ -250,12 +470,17 @@ paper2run/
 │  ├─ config.py
 │  ├─ models.py
 │  ├─ interfaces.py
+│  ├─ approval.py
+│  ├─ progress.py
 │  ├─ pdf_loader.py
 │  ├─ prompt_loader.py
 │  ├─ dsh_agent.py
 │  ├─ prompts/
 │  │  ├─ base_rules.md
-│  │  └─ extract_paper.md
+│  │  ├─ extract_paper.md
+│  │  ├─ plan_reproduction.md
+│  │  ├─ plan_environment.md
+│  │  └─ reproduction_agent.md
 │  ├─ pipeline/
 │  │  ├─ __init__.py
 │  │  └─ orchestrator.py
@@ -270,26 +495,30 @@ paper2run/
 │  │  ├─ entrypoints.py
 │  │  ├─ files.py
 │  │  ├─ manifests.py
+│  │  ├─ parameter_names.py
+│  │  ├─ source_parameters.py
 │  │  └─ service.py
+│  ├─ reproduction/
+│  │  ├─ __init__.py
+│  │  ├─ models.py
+│  │  ├─ preflight.py
+│  │  ├─ builder.py
+│  │  ├─ docker_config.py
+│  │  ├─ verifier.py
+│  │  ├─ agent.py
+│  │  └─ workflow.py
 │  └─ reporting/
 │     └─ __init__.py
-├─ tests/
-│  ├─ test_contracts.py
-│  ├─ test_pipeline.py
-│  ├─ test_models.py
-│  ├─ test_pdf_loader.py
-│  ├─ test_prompt_loader.py
-│  ├─ test_dsh_agent.py
-│  ├─ test_repo_inspection.py
-│  ├─ test_reporting.py
-│  └─ test_run_paper_cli.py
 ├─ scripts/
 │  ├─ run_paper.py
+│  ├─ setup_runtime.ps1
 │  └─ setup_dsh.ps1
+├─ tests/
 ├─ artifacts/                 # 本地运行产物，不提交 Git
 ├─ data/
 ├─ pyproject.toml
 ├─ README.md
+├─ CONTRIBUTING.md
 └─ .gitignore
 ```
 
@@ -300,33 +529,52 @@ paper2run/
   → 按页提取文本
   → DSH Agent 抽取论文信息
   → Pydantic 校验 PaperReport
-  → GitHub 仓库发现
+  → GitHub 仓库发现与候选排序
+  → 仓库选择人工确认（交互终端）
   → 获取仓库
-  → 解析依赖、入口与运行命令
+  → 解析依赖、入口、运行命令和源码参数
   → 比较论文与仓库实验条件
-  → 生成 Markdown/Word 报告
-  → 保存最终 result.json
+  → 生成 Markdown/Word 分析报告
+  → DSH 生成复现计划
+  → 复现计划人工确认或修改
+  → DSH 生成环境方案和 Dockerfile
+  → 基础镜像预检
+  → 环境修复 Agent 与 Docker 构建
+  → 可选：ReproductionWorkflow 实验执行主流程
+       → 数据集准备
+       → Smoke Test
+       → 最小实验
+       → 指标提取
+       → 论文指标比较
+       → 复现结果报告
 ```
+
+`--run-experiment` 启用最后一段实验执行主流程。当前该流程的模块都通过 `ReproductionModules` 注入；尚未接入具体实现的阶段会返回 `not_configured`，并写入 `workspace/reproduction/result.json`，不会伪造成功结果。
 
 ## 3. 文件说明
 
-| 文件                             | 作用                                               |
-| -------------------------------- | -------------------------------------------------- |
-| `app/config.py`                | 管理路径、DSH 配置和模型参数                       |
-| `app/models.py`                | 定义 PDF、仓库、依赖、实验参数、证据和最终报告模型 |
-| `app/interfaces.py`            | 定义仓库发现、仓库检查和报告渲染的服务接口         |
-| `app/pdf_loader.py`            | 按页读取 PDF 文本、页码和元数据                    |
-| `app/prompt_loader.py`         | 加载中文 Prompt、替换变量并阻止路径穿越            |
-| `app/dsh_agent.py`             | 串联 PDF、Prompt、DSH 调用和结果校验               |
-| `app/pipeline/`                | 串联完整分析流程                                   |
-| `app/repo_discovery/`          | GitHub 检索、仓库获取、候选排序和官方状态判断      |
-| `app/repo_inspection/`         | 依赖、入口、运行命令解析及实验条件比较             |
-| `app/reporting/`               | 生成 Markdown 和 Word 报告                         |
-| `app/prompts/base_rules.md`    | 定义证据、安全和输出规则                           |
-| `app/prompts/extract_paper.md` | 定义论文信息抽取任务                               |
-| `scripts/setup_dsh.ps1`        | 安装并验证本地 DSH runtime                         |
-| `scripts/run_paper.py`         | 命令行完整分析入口                                 |
-| `tests/`                       | 覆盖模型、流程、模块和 CLI 的测试                  |
+| 文件或目录                       | 作用                                                           |
+| -------------------------------- | -------------------------------------------------------------- |
+| `app/config.py`                  | 管理路径、DSH、Git、Docker 和模型配置                           |
+| `app/models.py`                  | 定义 PDF、仓库、依赖、实验参数、证据和报告模型                   |
+| `app/interfaces.py`              | 定义仓库发现、检查、运行和复现工作流的跨模块 Protocol            |
+| `app/approval.py`                | 定义人工审核取消异常和复现计划审核结果                           |
+| `app/progress.py`                | 命令行阶段进度回显和 `logs/cli.log` 日志                         |
+| `app/pdf_loader.py`              | 按页读取 PDF 文本、页码和元数据                                 |
+| `app/prompt_loader.py`           | 加载中文 Prompt、替换变量并阻止路径穿越                          |
+| `app/dsh_agent.py`               | 串联 PDF、Prompt、DSH 调用、计划修订和结果校验                   |
+| `app/pipeline/`                  | 串联论文分析、仓库发现、仓库检查和报告生成                       |
+| `app/repo_discovery/`            | GitHub 检索、仓库获取、候选排序和官方状态判断                    |
+| `app/repo_inspection/`           | 依赖、入口、运行命令、源码参数解析和实验条件比较                 |
+| `app/reproduction/`              | 复现环境预检、Docker 构建、环境修复 Agent 和插件化工作流         |
+| `app/reproduction/models.py`     | 复现计划、环境方案、RunRequest/RunResult 和 ReproductionResult 模型 |
+| `app/reproduction/workflow.py`   | `ReproductionWorkflow` 和可插拔模块容器 `ReproductionModules`    |
+| `app/reporting/`                 | 生成 Markdown 和 Word 分析报告                                  |
+| `app/prompts/`                   | 存放论文抽取、复现计划、环境计划和环境 Agent 的中文 Prompt       |
+| `scripts/run_paper.py`           | 命令行入口、模块装配、人工确认和主流程编排                       |
+| `scripts/setup_runtime.ps1`      | 安装项目本地 Python 环境、Node runtime 和 DSH                    |
+| `scripts/setup_dsh.ps1`          | 安装并验证本地 DSH runtime                                      |
+| `tests/`                         | 覆盖模型、接口、流程、CLI、仓库检查和复现工作流的测试             |
 
 # 三、协作说明
 
@@ -336,21 +584,25 @@ paper2run/
 
 | 模块 | 主要目录 | 负责内容 |
 | --- | --- | --- |
-| 共享契约与流程集成 | `app/models.py`、`app/interfaces.py`、`app/pipeline/` | 数据模型、模块接口、流水线集成 |
-| 仓库发现 | `app/repo_discovery/` | GitHub 检索、仓库获取、候选仓库排序与官方状态判断 |
-| 仓库检查 | `app/repo_inspection/` | 依赖文件解析、入口与运行命令分析、论文与仓库实验条件比较 |
-| 报告生成 | `app/reporting/` | Markdown 和 Word 报告渲染 |
+| 共享契约与流程集成 | `app/models.py`、`app/interfaces.py`、`app/approval.py`、`app/progress.py`、`app/pipeline/`、`app/reproduction/models.py`、`app/reproduction/workflow.py`、`scripts/run_paper.py` | 共享模型、Protocol、人工确认、插件装配和主流程 |
+| 仓库发现 | `app/repo_discovery/` | GitHub 检索、仓库获取、候选排序和官方状态判断 |
+| 仓库检查 | `app/repo_inspection/` | 依赖、入口、运行命令、源码参数和实验条件比较 |
+| 复现环境 | `app/reproduction/` | 基础镜像预检、Dockerfile 修复 Agent、Docker 构建和验证 |
+| 数据与执行模块 | `app/reproduction/dataset.py`、`app/reproduction/runner.py` | 数据集准备、Smoke Test 和受控沙箱执行（待实现） |
+| 指标与判定 | `app/reproduction/metrics.py`、`app/reproduction/evaluator.py` | 指标提取、容差比较和复现判定（待实现） |
+| 命令规格模块 | `app/reproduction/spec_builder.py` | 把计划、仓库命令和环境方案转换为 `ExperimentSpec`（待实现） |
+| 报告生成 | `app/reporting/` | 分析报告和复现结果报告渲染 |
 
 每个人应只修改自己负责的模块目录。需要跨模块修改时，先与对应负责人确认。
 
 ## 2. 分支与 PR
 
-不要把所有人的修改都直接堆到 `main` 分支。每个功能从最新的 `main` 创建独立分支：
+不要把所有人的修改都直接堆到 `main` 分支。每个模块功能从最新的 `main` 创建独立分支：
 
 ```powershell
 git switch main
 git pull origin main
-git switch -c feat/repo-discovery
+git switch -c feat/<模块名>
 ```
 
 推荐分支名：
@@ -358,7 +610,9 @@ git switch -c feat/repo-discovery
 ```text
 feat/repo-discovery
 feat/repo-inspection
-feat/reporting
+feat/reproduction-workflow
+feat/experiment-runner
+feat/metrics-evaluator
 fix/<问题名>
 docs/<文档主题>
 ```
@@ -366,41 +620,50 @@ docs/<文档主题>
 完成一个可独立评审的小功能后提交 Pull Request。PR 合并前应满足：
 
 1. 只包含当前模块的修改；
-2. 不提交 `.venv/`、`artifacts/`、API Key 和运行产物。
+2. 不提交 `.venv/`、`artifacts/`、API Key 和运行产物；
+3. 单元测试通过；
+4. 跨模块改动已经通过共享接口完成。
+
+集成里程碑可以由集成负责人在本地测试通过后直接合并到 `main`，但成员模块开发仍建议通过独立分支和 PR。
 
 ## 3. 共享文件单写者规则
 
-以下文件由集成负责人统一维护，避免多人同时修改造成冲突：
+以下共享契约和集成文件由集成负责人统一维护：
 
 - `app/models.py`
-- `app/config.py`
 - `app/interfaces.py`
+- `app/approval.py`
+- `app/progress.py`
 - `app/pipeline/`
+- `app/reproduction/models.py`
+- `app/reproduction/workflow.py`
 - `scripts/run_paper.py`
+- `app/prompts/`
 - `pyproject.toml`
 - `.github/`
-- 根目录 `README.md`
+- 根目录 `README.md`、`CONTRIBUTING.md`
 
-需要新增共享模型字段、依赖或接口时，先说明需求，由集成负责人修改共享契约并合并后，其他成员再同步最新 `main`。
+其他成员需要增加字段、依赖或协议时，先说明需求，由集成负责人修改共享契约并合并后，成员再同步最新 `main`。
 
-## 4. 模块接口
+## 4. 模块接口与插件接入
 
-各模块只通过统一的 Pydantic 模型和 `app/interfaces.py` 中的协议交互：
+模块之间只通过 `app/interfaces.py` 中的协议和 Pydantic 模型交互：
 
 ```text
-RepoDiscoveryService
-  → list[RepoCandidate]
-  → Path
-
-RepoInspectionService
-  → RepoInspectionResult
-  → ExperimentComparison
-
-ReportRenderer
-  → list[Path]
+RepoDiscoveryService  → list[RepoCandidate] / Path
+RepoInspectionService → RepoInspectionResult / ExperimentComparison
+ReportRenderer        → list[Path]
+ExperimentSpecBuilder → ExperimentSpec
+DatasetProvider       → DatasetResult
+SandboxRunner         → RunResult
+MetricExtractor       → MetricObservation
+ReproductionEvaluator → ReproductionVerdict
+ReproductionReportRenderer → list[Path]
 ```
 
-不要让一个业务模块直接导入另一个业务模块的内部文件。模块组合统一放在 `app/pipeline/` 中完成。
+业务模块不要直接导入另一个业务模块的内部文件。实验执行模块通过 `ReproductionModules` 注入，装配入口在 `scripts/run_paper.py` 的 `_build_reproduction_modules()` 中，业务模块不需要修改主流程。
+
+`ExperimentSpecBuilder` 当前只定义协议，具体命令筛选和转换逻辑尚未实现。
 
 ## 5. 提交前检查
 
@@ -417,12 +680,14 @@ git rebase origin/main
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-测试未通过时不要提交 PR。
+测试未通过时不要提交。
 
 # 四、待完成工作
 
-1. 增强 YAML、配置文件、CLI 参数和 README 的语义匹配，减少自由文本实验参数被误判为缺失。
-2. 实现隔离环境配置、最小运行路径和沙箱实验执行。
-3. 使用多篇不同领域论文建立评测集，统计仓库发现、依赖解析和参数比较准确率。
-4. 继续优化报告中的差异高亮和缺失项定位。
-5. 完成图形界面。
+1. 实现 `ExperimentSpecBuilder`：从复现计划、仓库运行命令、脚本和环境方案筛选并转换出安全的 `ExperimentSpec`，补齐 `experiment_command`。
+2. 实现 `DatasetProvider`：数据获取、路径放置、SHA256、行列数和来源记录。
+3. 实现 `SandboxRunner`：受控 `docker run`、挂载限制、超时、日志和退出码收集。
+4. 执行 Smoke Test 和最小实验，串通 `ReproductionWorkflow`。
+5. 实现 `MetricExtractor` 和 `ReproductionEvaluator`，完成论文指标比较和判定。
+6. 实现 `ReproductionReportRenderer`，输出复现结果 JSON/Markdown 报告。
+7. 增加运行时失败后的 Agent 诊断循环、多论文评测集和图形界面。

@@ -10,12 +10,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.config import GIT_BIN
 from app.models import (
     Evidence,
     EvidenceKind,
     PaperMetadata,
     RepoCandidate,
-    RepoOfficialStatus,
 )
 from app.repo_discovery.github import (
     GitHubApiError,
@@ -164,15 +164,9 @@ class GitHubRepoDiscovery:
             )
             candidates.append((ranked, candidate))
 
-        status_priority = {
-            RepoOfficialStatus.OFFICIAL: 3,
-            RepoOfficialStatus.LIKELY_OFFICIAL: 2,
-            RepoOfficialStatus.UNKNOWN: 1,
-            RepoOfficialStatus.THIRD_PARTY: 0,
-        }
         candidates.sort(
             key=lambda item: (
-                -status_priority[item[0].status],
+                -item[0].ranking_score,
                 -item[1].confidence,
                 -item[0].title_similarity,
                 item[1].url.casefold(),
@@ -202,7 +196,7 @@ class GitHubRepoDiscovery:
             )
 
         command = [
-            "git",
+            GIT_BIN,
             "-c",
             "http.version=HTTP/1.1",
             "clone",

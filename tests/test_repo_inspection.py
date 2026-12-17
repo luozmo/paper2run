@@ -13,6 +13,7 @@ from app.models import (
 from app.repo_inspection import (
     RepositoryInspectionError,
     RepositoryInspector,
+    group_of,
 )
 
 
@@ -482,3 +483,203 @@ def test_compare_without_parameters_adds_warning(tmp_path: Path) -> None:
     assert comparison.items == []
     assert comparison.missing_items == []
     assert any("未抽取到实验参数" in warning for warning in comparison.warnings)
+
+
+def test_inspect_extracts_argparse_defaults_and_source_parameters(
+    tmp_path: Path,
+) -> None:
+    write(tmp_path, "requirements.txt", "torch==1.8.0\n")
+    write(
+        tmp_path,
+        "main/1d_regression.py",
+        "\n".join(
+            [
+                "import argparse",
+                "import torch",
+                "",
+                "parser = argparse.ArgumentParser()",
+                "parser.add_argument('--epochs', type=int, default=30)",
+                "parser.add_argument('--batch-size', type=int, default=128)",
+                "parser.add_argument('--lr', type=float, default=1e-3)",
+                "parser.add_argument('--seed', type=int)",
+                "parser.add_argument('--data', type=str, default='sine')",
+                "args = parser.parse_args()",
+                "",
+                "batch_size = 5",
+                "optimizer = torch.optim.RMSprop([], lr=1e-3)",
+            ]
+        ),
+    )
+
+    inspection = RepositoryInspector().inspect(
+        repo_url="https://github.com/example/repo",
+        repository_path=tmp_path,
+    )
+
+    parameters = inspection.parameters
+    epochs = [
+        item
+        for item in parameters
+        if item.name == "epochs" and item.value == "30"
+    ]
+    assert epochs
+    assert epochs[0].origin == "argparse"
+    assert epochs[0].source.locator == "main/1d_regression.py:5"
+
+    assert any(
+        item.name == "batch_size" and item.value == "128"
+        for item in parameters
+    )
+    assert any(
+        item.name == "batch_size" and item.value == "5"
+        for item in parameters
+    )
+    assert any(
+        item.name == "learning_rate" and item.value == "0.001"
+        for item in parameters
+    )
+    assert any(
+        item.name == "dataset" and item.value == "sine"
+        for item in parameters
+    )
+    assert any(
+        item.name == "optimizer" and item.value == "RMSprop"
+        for item in parameters
+    )
+    assert any(
+        item.name == "seed" and item.value is None
+        for item in parameters
+    )
+    assert "源码参数" in inspection.structure_summary
+
+
+def test_compare_uses_run_commands_source_and_chinese_names(
+    tmp_path: Path,
+) -> None:
+    write(tmp_path, "requirements.txt", "torch==1.8.0\n")
+    write(
+        tmp_path,
+        "main/train.py",
+        "\n".join(
+            [
+                "import torch",
+                "",
+                "if __name__ == '__main__':",
+                "    batch_size = 5",
+                "    optimizer = torch.optim.RMSprop([], lr=1e-3)",
+            ]
+        ),
+    )
+    write(
+        tmp_path,
+        "README.md",
+        "```bash\npython missing_launcher.py --epochs 30 --batch_size 5 --lr 1e-3\n```\n",
+    )
+    inspector = RepositoryInspector()
+    inspection = inspector.inspect(
+        repo_url="https://github.com/example/repo",
+        repository_path=tmp_path,
+    )
+    paper = PaperReport(
+        paper=PaperMetadata(title="Neural ODE Processes"),
+        experiment_parameters=[
+            ExperimentParameter(
+                name="1D 回归训练轮数",
+                value="30 epochs",
+                category=ExperimentCategory.TRAINING,
+            ),
+            ExperimentParameter(
+                name="1D 训练采样设置",
+                value="batch size = 5；context size ∈ [1,10]",
+                category=ExperimentCategory.TRAINING,
+            ),
+            ExperimentParameter(
+                name="优化器与学习率",
+                value="RMSprop，learning rate = 1×10−3",
+                category=ExperimentCategory.TRAINING,
+            ),
+        ],
+    )
+
+    comparison = inspector.compare(paper=paper, repository=inspection)
+
+    statuses = {item.name: item.status for item in comparison.items}
+    assert statuses["1D 回归训练轮数"] == "match"
+    assert statuses["1D 训练采样设置"] == "match"
+    assert statuses["优化器与学习率"] == "match"
+    assert comparison.missing_items == []
+    epochs_item = next(
+        item for item in comparison.items if item.name == "1D 回归训练轮数"
+    )
+    assert any(
+        evidence.locator == "run_commands[0]"
+        for evidence in epochs_item.evidence
+    )
+    batch_item = next(
+        item for item in comparison.items if item.name == "1D 训练采样设置"
+    )
+    assert any(
+        evidence.locator.startswith("main/train.py:")
+        for evidence in batch_item.evidence
+    )
+
+
+def test_compare_separates_unparsed_from_missing(tmp_path: Path) -> None:
+    write(tmp_path, "requirements.txt", "torch==1.8.0\n")
+    write(
+        tmp_path,
+        "main/train.py",
+        "\n".join(
+            [
+                "import argparse",
+                "",
+                "parser = argparse.ArgumentParser()",
+                "parser.add_argument('--seed', type=int)",
+                "args = parser.parse_args()",
+                "",
+                "if __name__ == '__main__':",
+                "    seed = args.seed",
+            ]
+        ),
+    )
+    inspector = RepositoryInspector()
+    inspection = inspector.inspect(
+        repo_url="https://github.com/example/repo",
+        repository_path=tmp_path,
+    )
+    paper = PaperReport(
+        paper=PaperMetadata(title="Example Paper"),
+        experiment_parameters=[
+            ExperimentParameter(
+                name="随机种子",
+                value="42",
+                category=ExperimentCategory.TRAINING,
+            ),
+            ExperimentParameter(
+                name="不存在的实验参数",
+                value="999",
+                category=ExperimentCategory.OTHER,
+            ),
+        ],
+    )
+
+    comparison = inspector.compare(paper=paper, repository=inspection)
+
+    statuses = {item.name: item.status for item in comparison.items}
+    assert statuses["随机种子"] == "present_but_unparsed"
+    assert statuses["不存在的实验参数"] == "missing_in_repository"
+    assert [item.field for item in comparison.missing_items] == [
+        "experiment_parameters.不存在的实验参数"
+    ]
+    assert [item.field for item in comparison.unparsed_items] == [
+        "experiment_parameters.随机种子"
+    ]
+    assert any("未解析" in warning for warning in comparison.warnings)
+    assert any("缺失" in warning for warning in comparison.warnings)
+
+
+def test_group_of_maps_chinese_parameter_names() -> None:
+    assert group_of("1D 回归训练轮数") == "epochs"
+    assert group_of("1D 训练采样设置") == "batch_size"
+    assert group_of("优化器与学习率") == "learning_rate"
+    assert group_of("随机种子") == "seed"

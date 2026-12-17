@@ -33,6 +33,7 @@ from app.repo_inspection.manifests import (
     DEFAULT_MAX_MANIFESTS,
     discover_manifests,
 )
+from app.repo_inspection.source_parameters import collect_source_parameters
 
 LANGUAGE_SUFFIXES: dict[str, str] = {
     ".py": "Python",
@@ -136,6 +137,8 @@ class RepositoryInspector:
                 if entry_point.command
             ][: self.max_run_commands]
 
+        source_parameters = collect_source_parameters(root)
+
         if not manifests:
             warnings.append("仓库中未找到依赖清单文件")
         if not entry_points:
@@ -149,6 +152,7 @@ class RepositoryInspector:
             dependency_count=len(dependencies),
             entry_point_count=len(entry_points),
             run_command_count=len(run_commands),
+            source_parameter_count=len(source_parameters),
             has_readme=readme_path is not None,
         )
 
@@ -159,6 +163,7 @@ class RepositoryInspector:
             dependencies=dependencies,
             entry_points=entry_points,
             run_commands=run_commands,
+            parameters=source_parameters,
             structure_summary=summary,
             warnings=warnings,
         )
@@ -223,6 +228,7 @@ def _summarize(
     dependency_count: int,
     entry_point_count: int,
     run_command_count: int,
+    source_parameter_count: int,
     has_readme: bool,
 ) -> str:
     parts: list[str] = []
@@ -243,6 +249,7 @@ def _summarize(
     parts.append(f"依赖 {dependency_count} 项")
     parts.append(f"入口脚本 {entry_point_count} 个")
     parts.append(f"运行命令 {run_command_count} 条")
+    parts.append(f"源码参数 {source_parameter_count} 项")
     parts.append("含 README" if has_readme else "无 README")
 
     return "；".join(parts) + "。"

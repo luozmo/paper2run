@@ -1,0 +1,272 @@
+"""Machine-readable reproduction plan models."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models import Evidence, RepoOfficialStatus
+
+
+class PlanStepStatus(str, Enum):
+    PENDING = "pending"
+
+
+class PlanEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    locator: str = Field(min_length=1)
+    quote: str | None = None
+    page: int | None = Field(default=None, ge=1)
+
+
+class MetricTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    name: str = Field(min_length=1)
+    paper_value: float
+    paper_value_text: str = Field(min_length=1)
+    unit: str | None = None
+    evidence: list[PlanEvidence] = Field(min_length=1)
+
+
+class PlanStep(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    id: str = Field(min_length=1)
+    goal: str = Field(min_length=1)
+    status: PlanStepStatus = PlanStepStatus.PENDING
+
+
+class ReproductionPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    schema_version: Literal["1.0"] = "1.0"
+    paper_title: str = Field(min_length=1)
+    paper_url: str | None = None
+    repository_url: str = Field(min_length=1)
+    repository_status: RepoOfficialStatus
+    experiment_name: str = Field(min_length=1)
+    dataset: str | None = None
+    selection_reason: str = Field(min_length=1)
+    metric: MetricTarget
+    tolerance_relative: float = Field(gt=0, le=0.25)
+    tolerance_reason: str = Field(min_length=1)
+    success_definition: str = Field(min_length=1)
+    steps: list[PlanStep] = Field(min_length=1)
+    risks: list[str] = Field(default_factory=list)
+    requires_human_approval: list[str] = Field(default_factory=list)
+
+
+class EnvironmentPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"] = "1.0"
+    base_image: str = Field(min_length=1)
+    workdir: str = Field(min_length=1)
+    python_version: str | None = None
+    system_packages: list[str] = Field(default_factory=list)
+    python_requirements_file: str | None = None
+    environment_variables: dict[str, str] = Field(default_factory=dict)
+    build_context: str = Field(min_length=1)
+    smoke_commands: list[str] = Field(min_length=1)
+    risks: list[str] = Field(default_factory=list)
+    requires_human_approval: list[str] = Field(default_factory=list)
+
+
+class BaseImagePreflightResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_image: str = Field(min_length=1)
+    status: Literal["local", "pulled", "unavailable"]
+    detail: str = Field(min_length=1)
+    duration_seconds: float | None = Field(default=None, ge=0)
+    log_path: str | None = None
+
+
+class EnvironmentBuildResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success", "failed"]
+    image_tag: str = Field(min_length=1)
+    exit_code: int
+    duration_seconds: float | None = Field(default=None, ge=0)
+    log_path: str = Field(min_length=1)
+    error_summary: str | None = None
+
+
+class ReproductionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal[
+        "read_file",
+        "write_file",
+        "docker_build",
+        "ask_human",
+        "finish",
+    ]
+    reason: str = Field(min_length=1)
+    path: str | None = None
+    content: str | None = None
+    question: str | None = Field(default=None, min_length=1)
+    status: Literal["success", "failed", "needs_human"] | None = None
+    summary: str | None = None
+
+
+class EnvironmentRepairResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success", "failed", "needs_human"]
+    steps: int = Field(ge=0)
+    build_attempts: int = Field(ge=0)
+    summary: str = Field(min_length=1)
+    final_build: EnvironmentBuildResult | None = None
+
+
+class DatasetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    source_url: str | None = None
+    target_relative_path: str = Field(min_length=1)
+    expected_files: list[str] = Field(default_factory=list)
+    expected_sha256: str | None = None
+
+
+class DatasetResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["available", "downloaded", "failed"]
+    name: str = Field(min_length=1)
+    local_path: str | None = None
+    source: str | None = None
+    sha256: str | None = None
+    rows: int | None = Field(default=None, ge=0)
+    columns: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    error_summary: str | None = None
+
+
+class MountSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_path: str = Field(min_length=1)
+    container_path: str = Field(min_length=1)
+    read_only: bool = False
+
+
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_tag: str = Field(min_length=1)
+    command: list[str] = Field(min_length=1)
+    workdir: str = Field(min_length=1, default="/workspace")
+    mounts: list[MountSpec] = Field(default_factory=list)
+    environment: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: int = Field(default=3600, ge=1)
+    network_enabled: bool = False
+
+
+class RunResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["success", "failed", "timeout", "cancelled"]
+    exit_code: int | None = None
+    duration_seconds: float | None = Field(default=None, ge=0)
+    stdout_path: str | None = None
+    stderr_path: str | None = None
+    log_path: str | None = None
+    error_summary: str | None = None
+
+
+class MetricObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    value: float
+    unit: str | None = None
+    raw_text: str = Field(min_length=1)
+    source: Evidence
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+
+
+class MetricComparison(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target: MetricTarget
+    observation: MetricObservation | None = None
+    relative_error: float | None = Field(default=None, ge=0)
+    within_tolerance: bool | None = None
+    status: Literal["match", "mismatch", "missing", "inconclusive"]
+    reason: str = Field(min_length=1)
+
+
+class ReproductionVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[
+        "reproduced",
+        "not_reproduced",
+        "inconclusive",
+        "needs_human",
+    ]
+    comparisons: list[MetricComparison] = Field(default_factory=list)
+    summary: str = Field(min_length=1)
+
+
+class ExperimentSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiment_name: str = Field(min_length=1)
+    image_tag: str = Field(min_length=1)
+    workdir: str = Field(min_length=1, default="/workspace")
+    dataset_request: DatasetRequest | None = None
+    smoke_commands: list[str] = Field(default_factory=list)
+    experiment_command: list[str] | None = None
+    metric_targets: list[MetricTarget] = Field(default_factory=list)
+    mounts: list[MountSpec] = Field(default_factory=list)
+    environment: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: int = Field(default=3600, ge=1)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class StageResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stage: Literal[
+        "dataset",
+        "smoke_test",
+        "experiment",
+        "metrics",
+        "evaluation",
+        "report",
+    ]
+    status: Literal[
+        "completed",
+        "skipped",
+        "not_configured",
+        "failed",
+    ]
+    message: str = Field(min_length=1)
+    duration_seconds: float | None = Field(default=None, ge=0)
+
+
+class ReproductionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiment_name: str = Field(min_length=1)
+    status: Literal[
+        "reproduced",
+        "not_reproduced",
+        "incomplete",
+        "failed",
+    ]
+    stages: list[StageResult] = Field(default_factory=list)
+    dataset: DatasetResult | None = None
+    smoke_runs: list[RunResult] = Field(default_factory=list)
+    experiment_run: RunResult | None = None
+    observations: list[MetricObservation] = Field(default_factory=list)
+    verdict: ReproductionVerdict | None = None
+    report_paths: list[str] = Field(default_factory=list)

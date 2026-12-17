@@ -12,6 +12,19 @@ from app.models import (
     RepoCandidate,
     RepoInspectionResult,
 )
+from app.reproduction.models import (
+    DatasetRequest,
+    DatasetResult,
+    EnvironmentPlan,
+    ExperimentSpec,
+    MetricObservation,
+    MetricTarget,
+    ReproductionPlan,
+    ReproductionResult,
+    ReproductionVerdict,
+    RunRequest,
+    RunResult,
+)
 
 
 class RepoDiscoveryService(Protocol):
@@ -56,6 +69,76 @@ class ReportRenderer(Protocol):
         self,
         *,
         report: PaperReport,
+        output_dir: Path,
+    ) -> list[Path]:
+        ...
+
+
+class ExperimentSpecBuilder(Protocol):
+    """Convert planning artifacts into an executable experiment specification."""
+
+    def build(
+        self,
+        *,
+        reproduction_plan: ReproductionPlan,
+        repository_inspection: RepoInspectionResult,
+        environment_plan: EnvironmentPlan,
+        image_tag: str,
+        repository_path: Path,
+    ) -> ExperimentSpec:
+        ...
+
+
+class DatasetProvider(Protocol):
+    """Prepare and validate a dataset required by an experiment."""
+
+    def prepare(
+        self,
+        *,
+        request: DatasetRequest,
+        workspace: Path,
+    ) -> DatasetResult:
+        ...
+
+
+class SandboxRunner(Protocol):
+    """Execute one controlled command inside an isolated sandbox."""
+
+    def run(self, *, request: RunRequest) -> RunResult:
+        ...
+
+
+class MetricExtractor(Protocol):
+    """Extract one comparable metric from an experiment run result."""
+
+    def extract(
+        self,
+        *,
+        target: MetricTarget,
+        run: RunResult,
+    ) -> MetricObservation | None:
+        ...
+
+
+class ReproductionEvaluator(Protocol):
+    """Compare observed metrics with paper targets and tolerance."""
+
+    def evaluate(
+        self,
+        *,
+        targets: list[MetricTarget],
+        observations: list[MetricObservation],
+    ) -> ReproductionVerdict:
+        ...
+
+
+class ReproductionReportRenderer(Protocol):
+    """Export a reproduction result as human-readable and structured files."""
+
+    def render(
+        self,
+        *,
+        result: ReproductionResult,
         output_dir: Path,
     ) -> list[Path]:
         ...

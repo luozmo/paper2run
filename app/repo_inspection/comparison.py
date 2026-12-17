@@ -1,8 +1,7 @@
 """Compare paper experiment conditions with repository declarations.
 
-Only static evidence is used: dependency manifests and documented run
-commands. Anything that cannot be located is reported as
-``missing_in_repository`` instead of being guessed.
+Static evidence comes from dependency manifests, documented run commands,
+entry-point commands and bounded AST extraction of Python parameters.
 """
 
 from __future__ import annotations
@@ -20,88 +19,17 @@ from app.models import (
     ExperimentComparisonItem,
     MissingItem,
     PaperReport,
-    RepositoryEntryPoint,
     RepoInspectionResult,
 )
-
-GROUP_ALIASES: dict[str, frozenset[str]] = {
-    "batch_size": frozenset(
-        {"batch_size", "batchsize", "bs", "batch", "train_batch_size"}
-    ),
-    "learning_rate": frozenset(
-        {
-            "learning_rate",
-            "learningrate",
-            "lr",
-            "initial_lr",
-            "base_lr",
-            "train_learning_rate",
-        }
-    ),
-    "epochs": frozenset(
-        {
-            "epochs",
-            "epoch",
-            "num_epochs",
-            "n_epochs",
-            "max_epochs",
-            "num_train_epochs",
-            "train_epochs",
-        }
-    ),
-    "seed": frozenset(
-        {"seed", "seeds", "random_seed", "manual_seed", "torch_seed"}
-    ),
-    "optimizer": frozenset(
-        {"optimizer", "optim", "opt", "optimizer_type", "optimizer_name"}
-    ),
-    "dataset": frozenset(
-        {
-            "dataset",
-            "datasets",
-            "data",
-            "dataset_name",
-            "data_dir",
-            "data_path",
-            "train_data",
-        }
-    ),
-    "model": frozenset(
-        {
-            "model",
-            "models",
-            "model_name",
-            "arch",
-            "architecture",
-            "backbone",
-            "network",
-        }
-    ),
-    "framework": frozenset(
-        {"framework", "library", "lib", "backend", "toolkit"}
-    ),
-    "hardware": frozenset(
-        {"hardware", "device", "gpu", "gpus", "accelerator", "cuda"}
-    ),
-    "precision": frozenset(
-        {"precision", "dtype", "amp", "mixed_precision", "fp16", "bf16"}
-    ),
-    "weight_decay": frozenset({"weight_decay", "wd", "l2"}),
-    "dropout": frozenset({"dropout", "dropout_rate"}),
-}
-
-NAME_TO_GROUP: dict[str, str] = {
-    alias: group for group, aliases in GROUP_ALIASES.items() for alias in aliases
-}
-
-SHORT_FLAGS: dict[str, str] = {
-    "b": "batch_size",
-    "lr": "learning_rate",
-    "e": "epochs",
-    "s": "seed",
-    "opt": "optimizer",
-    "m": "model",
-}
+from app.repo_inspection.parameter_names import (
+    GROUP_ALIASES,
+    NUMERIC_GROUPS,
+    SHORT_FLAGS,
+    canonical_name,
+    canonical_parameter_name,
+    group_candidates,
+    group_of,
+)
 
 FRAMEWORK_ALIASES: dict[str, frozenset[str]] = {
     "pytorch": frozenset({"torch", "pytorch"}),
@@ -119,6 +47,11 @@ GENERIC_HARDWARE = frozenset({"cuda", "gpu", "cpu", "cuda:0", "gpus"})
 
 VERSION_PATTERN = re.compile(r"\d+(?:\.\d+)+")
 FLAG_TOKEN_PATTERN = re.compile(r"^--?[A-Za-z]")
+NUMBER_TOKEN = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+NUMBER_PATTERN = re.compile(rf"(?<![0-9A-Za-z_.]){NUMBER_TOKEN}")
+SCIENTIFIC_PATTERN = re.compile(
+    r"(\d+(?:\.\d+)?)\s*[×xX*]\s*10\s*\^?\s*([+\-]?\s*\d+)"
+)
 
 CATEGORY_GROUPS: dict[str, tuple[str, ...]] = {
     ExperimentCategory.DATASET.value: ("dataset",),
@@ -127,20 +60,46 @@ CATEGORY_GROUPS: dict[str, tuple[str, ...]] = {
     ExperimentCategory.HARDWARE.value: ("hardware",),
 }
 
+GROUP_NUMERIC_HINTS: dict[str, tuple[str, str | None]] = {
+    "batch_size": (
+        r"batch\s*size|batch_size|批量(?:大小)?|批大小|训练采样设置",
+        None,
+    ),
+    "learning_rate": (
+        r"learning\s*rate|learning_rate|lr|学习率",
+        None,
+    ),
+    "epochs": (r"epochs?|训练轮数|训练轮次|轮数", r"epochs?|轮|轮次"),
+    "seed": (r"random\s*seed|seed|随机种子|随机数种子|种子", None),
+    "context_size": (
+        r"context\s*size|context_size|上下文大小|上下文",
+        None,
+    ),
+    "target_size": (
+        r"target\s*size|target_size|目标大小|目标集大小",
+        None,
+    ),
+    "latent_dim": (
+        r"latent\s*(?:dim|dimension|size)|潜变量维度",
+        None,
+    ),
+    "hidden_dim": (
+        r"hidden\s*(?:dim|size|units|width)|隐藏层宽度|隐藏维度",
+        None,
+    ),
+    "num_layers": (
+        r"num(?:ber)?\s*(?:of\s*)?layers?|n_layers|层数",
+        None,
+    ),
+    "weight_decay": (r"weight\s*decay|weight_decay|权重衰减", None),
+    "dropout": (r"dropout|丢弃率", None),
+}
 
-def canonical_name(value: str) -> str:
-    """Normalise identifiers: ``Batch-Size`` -> ``batch_size``."""
-
-    return re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+CandidatePool = dict[str, list[tuple[str | None, list[Evidence]]]]
 
 
 def canonical_dependency(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name.strip().lower())
-
-
-def group_of(name: str) -> str:
-    canonical = canonical_name(name)
-    return NAME_TO_GROUP.get(canonical, canonical)
 
 
 def _normalise_value(value: str) -> str:
@@ -148,9 +107,30 @@ def _normalise_value(value: str) -> str:
     return re.sub(r"\s+", " ", text).lower()
 
 
+def _normalise_math_text(value: str) -> str:
+    text = value.replace("−", "-").replace("–", "-").replace("－", "-")
+    return SCIENTIFIC_PATTERN.sub(
+        lambda match: (
+            f"{match.group(1)}e{match.group(2).replace(' ', '')}"
+        ),
+        text,
+    )
+
+
+def _numbers(value: str) -> list[float]:
+    text = _normalise_math_text(value)
+    numbers: list[float] = []
+    for match in NUMBER_PATTERN.finditer(text):
+        try:
+            numbers.append(float(match.group(0)))
+        except ValueError:
+            continue
+    return numbers
+
+
 def _as_float(value: str) -> float | None:
     try:
-        return float(value)
+        return float(_normalise_math_text(value).strip())
     except ValueError:
         return None
 
@@ -172,66 +152,260 @@ def values_match(paper_value: str, repo_value: str) -> bool:
     return False
 
 
-def _flagged_values(
-    entry_points: list[RepositoryEntryPoint],
-) -> dict[str, list[tuple[str, list[Evidence]]]]:
-    """Collect ``--flag value`` pairs keyed by canonical group name."""
+def _paper_numbers_for_group(paper_value: str, group: str) -> list[float]:
+    text = _normalise_math_text(paper_value)
+    hint = GROUP_NUMERIC_HINTS.get(group)
+    if hint is not None:
+        keyword_pattern, unit_pattern = hint
+        patterns = [
+            rf"(?:{keyword_pattern})\s*[=:：]?\s*({NUMBER_TOKEN})",
+        ]
+        if unit_pattern:
+            patterns.append(
+                rf"({NUMBER_TOKEN})\s*(?:个)?\s*(?:{unit_pattern})"
+            )
+        for pattern in patterns:
+            found = []
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                try:
+                    found.append(float(match.group(1)))
+                except ValueError:
+                    continue
+            if found:
+                return found
+    return _numbers(text)
 
-    values: dict[str, list[tuple[str, list[Evidence]]]] = {}
 
-    for entry_point in entry_points:
-        if not entry_point.command:
+def values_match_for_group(
+    paper_value: str,
+    repo_value: str,
+    group: str,
+) -> bool:
+    """Compare a paper description with a static repository value."""
+
+    if values_match(paper_value, repo_value):
+        return True
+
+    paper_text = _normalise_math_text(paper_value).lower()
+    repo_text = _normalise_math_text(repo_value).lower()
+
+    if group in NUMERIC_GROUPS:
+        repo_numbers = _numbers(repo_text)
+        if not repo_numbers:
+            return False
+        paper_numbers = _paper_numbers_for_group(paper_text, group)
+        return any(
+            math.isclose(left, right, rel_tol=1e-9)
+            for left in repo_numbers
+            for right in paper_numbers
+        )
+
+    if group == "optimizer":
+        tail = re.split(r"[.]+", repo_text.strip())[-1]
+        return bool(tail) and tail in paper_text
+
+    if group in {"dataset", "model"}:
+        repo_tokens = _tokens(repo_text)
+        paper_tokens = set(_tokens(paper_text))
+        return any(
+            token in paper_tokens
+            or (len(token) >= 3 and token in paper_text)
+            for token in repo_tokens
+        )
+
+    compact_repo = _normalise_value(repo_text)
+    compact_paper = _normalise_value(paper_text)
+    if not compact_repo:
+        return False
+    if compact_repo == compact_paper:
+        return True
+    return len(compact_repo) >= 3 and compact_repo in compact_paper
+
+
+def _tokens(value: str) -> list[str]:
+    return [
+        token
+        for token in re.findall(r"[a-z0-9]+", value.lower())
+        if token
+    ]
+
+
+def _merge_candidate(
+    pool: CandidatePool,
+    group: str,
+    value: str | None,
+    evidence: list[Evidence],
+) -> None:
+    cleaned = value.strip().strip("'\"") if value is not None else None
+    if cleaned == "":
+        cleaned = None
+    candidates = pool.setdefault(group, [])
+    for old_value, old_evidence in candidates:
+        if old_value == cleaned:
+            known_locations = {item.locator for item in old_evidence}
+            old_evidence.extend(
+                item
+                for item in evidence
+                if item.locator not in known_locations
+            )
+            return
+    candidates.append((cleaned, list(evidence)))
+
+
+def _add_command_candidates(
+    pool: CandidatePool,
+    command: str,
+    evidence: list[Evidence],
+) -> None:
+    tokens = command.split()
+    for index, token in enumerate(tokens):
+        name: str | None = None
+        value: str | None = None
+
+        if (
+            token in {"-m", "-c"}
+            and index > 0
+            and tokens[index - 1].lower().startswith("python")
+        ):
             continue
 
-        tokens = entry_point.command.split()
-        for index, token in enumerate(tokens):
-            name: str | None = None
-            value: str | None = None
+        if token.startswith("--") and len(token) > 2:
+            body = token[2:]
+            if "=" in body:
+                body, value = body.split("=", 1)
+            name = body
+        elif (
+            token.startswith("-")
+            and not token.startswith("--")
+            and len(token) == 2
+        ):
+            name = SHORT_FLAGS.get(token[1])
 
-            if token.startswith("--") and len(token) > 2:
-                body = token[2:]
-                if "=" in body:
-                    body, value = body.split("=", 1)
-                name = body
-            elif (
-                token.startswith("-")
-                and not token.startswith("--")
-                and len(token) == 2
+        if name is None:
+            continue
+
+        if value is None and index + 1 < len(tokens):
+            following = tokens[index + 1]
+            if not FLAG_TOKEN_PATTERN.match(following):
+                value = following
+        if value is None:
+            continue
+
+        group = canonical_parameter_name(name)
+        _merge_candidate(pool, group, value, evidence)
+
+
+def _collect_candidates(
+    repository: RepoInspectionResult,
+) -> CandidatePool:
+    pool: CandidatePool = {}
+
+    for index, command in enumerate(repository.run_commands):
+        evidence = [
+            Evidence(
+                kind=EvidenceKind.REPO_FILE,
+                locator=f"run_commands[{index}]",
+                quote=command,
+                confidence=0.85,
+            )
+        ]
+        _add_command_candidates(pool, command, evidence)
+
+    for entry_point in repository.entry_points:
+        if not entry_point.command:
+            continue
+        evidence = list(entry_point.evidence)
+        if not evidence:
+            evidence = [
+                Evidence(
+                    kind=EvidenceKind.REPO_FILE,
+                    locator=entry_point.path,
+                    quote=entry_point.command,
+                    confidence=entry_point.confidence,
+                )
+            ]
+        _add_command_candidates(pool, entry_point.command, evidence)
+
+    for parameter in repository.parameters:
+        group = group_of(parameter.name)
+        _merge_candidate(
+            pool,
+            group,
+            parameter.value,
+            [parameter.source],
+        )
+
+    return pool
+
+
+def _parameter_groups(
+    parameter_name: str,
+    category: ExperimentCategory,
+) -> tuple[str, ...]:
+    groups = list(group_candidates(parameter_name))
+    if not any(group in GROUP_ALIASES for group in groups):
+        for group in CATEGORY_GROUPS.get(category.value, ()):
+            if group not in groups:
+                groups.append(group)
+    return tuple(groups)
+
+
+def _select_candidate(
+    pool: CandidatePool,
+    groups: tuple[str, ...],
+    paper_value: str,
+) -> tuple[str, str, str | None, list[Evidence]] | None:
+    mismatch: tuple[str, str, str | None, list[Evidence]] | None = None
+    unparsed: tuple[str, str, str | None, list[Evidence]] | None = None
+
+    for group in groups:
+        candidates = pool.get(group, [])
+        if not candidates:
+            continue
+
+        for value, evidence in candidates:
+            if value is not None and values_match_for_group(
+                paper_value,
+                value,
+                group,
             ):
-                name = SHORT_FLAGS.get(token[1])
+                return ("match", group, value, evidence)
 
-            if name is None:
-                continue
-
-            if value is None and index + 1 < len(tokens):
-                following = tokens[index + 1]
-                if not FLAG_TOKEN_PATTERN.match(following):
-                    value = following
-
-            if value is None:
-                continue
-
-            cleaned = _normalise_value(value)
-            if not cleaned:
-                continue
-
-            key = group_of(name)
-            values.setdefault(key, []).append(
-                (value.strip().strip("'\""), list(entry_point.evidence))
+        with_values = [
+            (value, evidence)
+            for value, evidence in candidates
+            if value is not None
+        ]
+        distinct_values = {value for value, _ in with_values}
+        if len(distinct_values) > 1 and unparsed is None:
+            merged_evidence: list[Evidence] = []
+            seen_locations: set[str] = set()
+            for _, evidence_items in candidates:
+                for item in evidence_items:
+                    if item.locator in seen_locations:
+                        continue
+                    seen_locations.add(item.locator)
+                    merged_evidence.append(item)
+                    if len(merged_evidence) >= 10:
+                        break
+            unparsed = (
+                "present_but_unparsed",
+                group,
+                None,
+                merged_evidence,
+            )
+        elif with_values and mismatch is None:
+            value, evidence = with_values[0]
+            mismatch = ("mismatch", group, value, evidence)
+        elif not with_values and unparsed is None:
+            unparsed = (
+                "present_but_unparsed",
+                group,
+                None,
+                candidates[0][1],
             )
 
-    return values
-
-
-def _lookup(
-    values: dict[str, list[tuple[str, list[Evidence]]]],
-    groups: tuple[str, ...],
-) -> tuple[str, list[Evidence]] | None:
-    for group in groups:
-        found = values.get(group)
-        if found:
-            return found[0]
-    return None
+    return mismatch or unparsed
 
 
 def _dependency_for_framework(
@@ -284,21 +458,25 @@ class ExperimentComparer:
         repository: RepoInspectionResult,
     ) -> ExperimentComparison:
         parameters = paper.experiment_parameters
-        flags = _flagged_values(repository.entry_points)
+        candidates = _collect_candidates(repository)
         dependencies = repository.dependencies
 
         items: list[ExperimentComparisonItem] = []
         missing: list[MissingItem] = []
+        unparsed: list[MissingItem] = []
         warnings: list[str] = []
 
         if not parameters:
-            warnings.append(
-                "论文中未抽取到实验参数，无法生成条件对比。"
-            )
+            warnings.append("论文中未抽取到实验参数，无法生成条件对比。")
 
-        if not dependencies and not repository.entry_points:
+        if (
+            not dependencies
+            and not repository.entry_points
+            and not repository.run_commands
+            and not repository.parameters
+        ):
             warnings.append(
-                "仓库中既未解析到依赖清单也未找到运行命令，"
+                "仓库中既未解析到依赖清单也未找到运行命令或源码参数，"
                 "对比结论可能偏向 missing_in_repository。"
             )
 
@@ -309,38 +487,60 @@ class ExperimentComparer:
             repo_value: str | None = None
             status = ComparisonStatus.UNKNOWN
 
-            resolved = self._resolve_from_flags(
-                parameter_value=parameter.value,
-                parameter_name=parameter.name,
-                category=category,
-                flags=flags,
+            groups = _parameter_groups(parameter.name, category)
+            resolved = _select_candidate(
+                candidates,
+                groups,
+                parameter.value,
             )
 
             if resolved is not None:
-                repo_value, flag_evidence = resolved
-                evidence.extend(flag_evidence)
-                status = (
-                    ComparisonStatus.MATCH
-                    if values_match(parameter.value, repo_value)
-                    else ComparisonStatus.MISMATCH
-                )
+                outcome, group, value, candidate_evidence = resolved
+                evidence.extend(candidate_evidence)
+                if outcome == "match":
+                    status = ComparisonStatus.MATCH
+                    repo_value = value
+                elif outcome == "mismatch":
+                    status = ComparisonStatus.MISMATCH
+                    repo_value = value
+                    note = (
+                        f"仓库中存在参数 {group} 的静态值，"
+                        "但未能与论文描述直接对齐"
+                    )
+                else:
+                    status = ComparisonStatus.PRESENT_BUT_UNPARSED
+                    note = (
+                        f"仓库中存在参数 {group} 的声明线索，"
+                        "但静态解析未能确定具体取值"
+                    )
+
                 if (
                     category is ExperimentCategory.HARDWARE
                     and status is ComparisonStatus.MISMATCH
-                    and _normalise_value(repo_value) in GENERIC_HARDWARE
+                    and repo_value is not None
                 ):
-                    status = ComparisonStatus.UNKNOWN
-                    note = "仓库只声明了设备类型，无法确认具体硬件型号"
+                    normalised_repo = _normalise_value(repo_value)
+                    if normalised_repo in GENERIC_HARDWARE:
+                        status = ComparisonStatus.UNKNOWN
+                        note = "仓库只声明了设备类型，无法确认具体硬件型号"
+                    elif re.fullmatch(r"\d+", normalised_repo):
+                        status = ComparisonStatus.UNKNOWN
+                        note = (
+                            "仓库只声明了 GPU 编号或数量，"
+                            "无法确认具体硬件型号"
+                        )
 
             elif category is ExperimentCategory.FRAMEWORK:
                 dependency = _dependency_for_framework(
-                    parameter.value, dependencies
+                    parameter.value,
+                    dependencies,
                 )
                 if dependency is not None:
                     repo_value = f"{dependency.name}{dependency.version or ''}"
                     evidence.append(dependency.source)
                     compatible = _versions_compatible(
-                        parameter.value, dependency
+                        parameter.value,
+                        dependency,
                     )
                     status = (
                         ComparisonStatus.MATCH
@@ -355,7 +555,8 @@ class ExperimentComparer:
                 ExperimentCategory.DATASET,
             ):
                 dependency = _dependency_for_framework(
-                    parameter.value, dependencies
+                    parameter.value,
+                    dependencies,
                 )
                 if dependency is not None:
                     repo_value = f"{dependency.name}{dependency.version or ''}"
@@ -363,7 +564,22 @@ class ExperimentComparer:
                     status = ComparisonStatus.MATCH
                     note = "仅在依赖清单中匹配到同名依赖，未核对实际配置"
 
-            if repo_value is None:
+            if status is ComparisonStatus.PRESENT_BUT_UNPARSED:
+                unparsed.append(
+                    MissingItem(
+                        field=f"experiment_parameters.{parameter.name}",
+                        description=(
+                            f"论文中的实验参数 {parameter.name}="
+                            f"{parameter.value} 在仓库中存在声明线索，"
+                            "但静态解析未能识别具体取值"
+                        ),
+                        reason=(
+                            "仓库代码中存在相关参数，"
+                            "但当前静态解析无法确定可比较的字面值"
+                        ),
+                    )
+                )
+            elif repo_value is None:
                 status = ComparisonStatus.MISSING_IN_REPOSITORY
                 missing.append(
                     MissingItem(
@@ -373,8 +589,8 @@ class ExperimentComparer:
                             f"{parameter.value} 未在仓库中找到对应声明"
                         ),
                         reason=(
-                            "仓库依赖清单、运行命令和入口脚本中均未出现"
-                            "该参数的取值"
+                            "仓库依赖清单、运行命令和源码静态解析中"
+                            "均未出现该参数的取值"
                         ),
                     )
                 )
@@ -391,39 +607,23 @@ class ExperimentComparer:
                 )
             )
 
+        if unparsed:
+            warnings.append(
+                f"有 {len(unparsed)} 项论文实验参数在仓库中存在声明线索，"
+                "但静态未解析出具体取值，需要人工确认。"
+            )
         if missing:
             warnings.append(
-                f"有 {len(missing)} 项论文实验参数在仓库中缺失，"
-                "复现前需要人工确认。"
+                f"有 {len(missing)} 项论文实验参数在仓库中缺失"
+                "（未找到对应声明），复现前需要人工确认。"
             )
 
         return ExperimentComparison(
             items=items,
             missing_items=missing,
+            unparsed_items=unparsed,
             warnings=warnings,
         )
-
-    def _resolve_from_flags(
-        self,
-        *,
-        parameter_value: str,
-        parameter_name: str,
-        category: ExperimentCategory,
-        flags: dict[str, list[tuple[str, list[Evidence]]]],
-    ) -> tuple[str, list[Evidence]] | None:
-        groups = CATEGORY_GROUPS.get(category.value)
-        if groups is None:
-            groups = (group_of(parameter_name),)
-
-        resolved = _lookup(flags, groups)
-        if resolved is not None:
-            return resolved
-
-        name_group = group_of(parameter_name)
-        if name_group not in groups:
-            return _lookup(flags, (name_group,))
-
-        return None
 
 
 def build_evidence_from_command(

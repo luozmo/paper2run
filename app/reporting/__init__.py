@@ -68,7 +68,7 @@ def _sections(report: PaperReport) -> list[tuple[str, list[_Block]]]:
     official = {"official": "官方", "likely_official": "可能官方", "third_party": "第三方", "unknown": "无法确认"}
     scope = {"core": "核心", "training": "训练", "evaluation": "评测", "optional": "可选", "unknown": "无法确认"}
     category = {"dataset": "数据集", "model": "模型", "framework": "框架", "hardware": "硬件", "training": "训练设置", "evaluation": "评测信息", "other": "其他"}
-    status = {"match": "一致", "mismatch": "不一致", "missing_in_repository": "仓库缺失", "missing_in_paper": "论文缺失", "unknown": "无法确认"}
+    status = {"match": "一致", "mismatch": "不一致", "present_but_unparsed": "仓库存在但未解析", "missing_in_repository": "仓库缺失", "missing_in_paper": "论文缺失", "unknown": "无法确认"}
     def value(v):
         return str(v) if v is not None else "未提供"
     repo = [f"仓库可用状态：{available[report.code_availability]}（未提供证据）", f"选中仓库：{value(report.selected_repo_url)}（未提供证据）"]
@@ -108,6 +108,9 @@ def _sections(report: PaperReport) -> list[tuple[str, list[_Block]]]:
         for item in missing:
             warnings.append(f"{context}缺失项：{item.field}；{item.description}；原因：{value(item.reason)}（未提供证据）")
         warnings.extend(f"{context}警告：{message}（未提供证据）" for message in messages)
+    if comparison:
+        for item in comparison.unparsed_items:
+            warnings.append(f"参数对照未解析项：{item.field}；{item.description}；原因：{value(item.reason)}（未提供证据）")
     overview = ["本报告文档整理已有分析数据，供准备复现论文时查阅。", f"上游仓库可用状态：{available[report.code_availability]}。", f"已提供候选仓库 {len(report.repo_candidates)} 个、汇总依赖 {len(report.dependencies)} 项、论文实验条件 {len(report.experiment_parameters)} 项。", "仓库检查结果：" + ("已提供。" if inspection else "未提供。"), "参数对照结果：" + ("已提供。" if comparison else "未提供。"), f"已有缺失项与警告 {len(warnings)} 条，详见对应章节。"]
     evidence_blocks = []
     for number, item in enumerate(evidence, 1):

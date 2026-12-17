@@ -49,6 +49,7 @@ class RankedRepository:
     confidence: float
     title_similarity: float
     author_match: bool
+    ranking_score: float
     reasons: tuple[str, ...]
 
 
@@ -120,13 +121,25 @@ def rank_repository(
     ).casefold()
     official_marker = any(marker in searchable for marker in _OFFICIAL_MARKERS)
     third_party_marker = any(marker in searchable for marker in _THIRD_PARTY_MARKERS)
+    explicit_code_match = explicit_in_paper and (
+        similarity >= 0.25 or official_marker or author_match
+    )
+    explicit_supporting = explicit_in_paper and not explicit_code_match
     reasons: list[str] = []
 
+    ranking_score = 0.65 * similarity
     if explicit_in_paper:
-        status = RepoOfficialStatus.OFFICIAL
-        confidence = 0.98
-        reasons.append("repository URL appears explicitly in the paper")
-    elif third_party_marker or repository.fork:
+        ranking_score += 0.35
+    if official_marker and similarity >= 0.25:
+        ranking_score += 0.30
+    if author_match and similarity >= 0.35:
+        ranking_score += 0.15
+    if third_party_marker or repository.fork:
+        ranking_score -= 0.35
+    if repository.archived:
+        ranking_score -= 0.08
+
+    if third_party_marker or repository.fork:
         status = RepoOfficialStatus.THIRD_PARTY
         confidence = 0.82 if third_party_marker else 0.72
         reasons.append(
@@ -134,9 +147,22 @@ def rank_repository(
             if third_party_marker
             else "repository is a fork"
         )
+    elif explicit_code_match:
+        status = RepoOfficialStatus.OFFICIAL
+        confidence = min(0.99, 0.92 + 0.06 * similarity)
+        reasons.append("repository URL appears explicitly in the paper")
+        reasons.append("explicit URL matches paper title or official metadata")
+    elif explicit_supporting:
+        status = RepoOfficialStatus.UNKNOWN
+        confidence = min(0.75, 0.5 + 0.3 * similarity)
+        reasons.append("repository URL appears explicitly in the paper")
+        reasons.append(
+            "explicit URL has low paper-title relevance; "
+            "may be a dataset or supporting resource"
+        )
     elif official_marker and similarity >= 0.25:
         status = RepoOfficialStatus.LIKELY_OFFICIAL
-        confidence = 0.84
+        confidence = min(0.92, 0.84 + 0.08 * similarity)
         reasons.append("repository metadata claims an official implementation")
     elif author_match and similarity >= 0.35:
         status = RepoOfficialStatus.LIKELY_OFFICIAL
@@ -163,5 +189,6 @@ def rank_repository(
         confidence=round(confidence, 4),
         title_similarity=similarity,
         author_match=author_match,
+        ranking_score=round(ranking_score, 4),
         reasons=tuple(reasons),
     )
