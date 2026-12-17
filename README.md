@@ -25,6 +25,14 @@ cd paper2run
 
 当前开发环境为 Windows x64。
 
+### 首次使用配置清单
+
+1. 准备 Python 3.10+、Git 和可以运行 `docker info` 的 Docker Desktop；Node.js 24.9+ 可由 `scripts/setup_runtime.ps1` 自动下载。
+2. 执行 `.\scripts\setup_runtime.ps1` 安装项目虚拟环境、本地 Node 和 DSH runtime。
+3. 创建 `artifacts/dsh-home-sdk/.credentials.yaml`，填写自己的 DeepSeek API Key（见第 4.3 节）。
+4. 如果 Docker 无法直接访问 Docker Hub，按“Docker 镜像拉取与网络配置”设置代理或镜像源。
+5. 可选：设置 `GITHUB_TOKEN` 提高 GitHub API 限额；路径、模型或运行时不在默认位置时，设置下方“项目路径配置”表中的对应环境变量。
+
 ### 安装 Git 和 Docker Desktop（Windows）
 
 如果尚未安装，可以使用 WinGet：
@@ -170,12 +178,16 @@ Get-ChildItem "$env:ProgramFiles\Docker" -Recurse -Filter docker.exe -ErrorActio
 | DSH Provider | `deepseek-official` | `PAPER2RUN_DSH_PROVIDER` |
 | DSH 模型 | `deepseek-v4-flash` | `PAPER2RUN_DSH_MODEL` 或 `--model` |
 | DSH Profile | `sdk` | `PAPER2RUN_DSH_PROFILE` |
+| DSH 最大输出 Token | `32768` | `PAPER2RUN_DSH_MAX_TOKENS` |
+| 请求超时（秒） | `300` | `PAPER2RUN_REQUEST_TIMEOUT_SECONDS` |
 | Git | `git`（PATH 中） | `PAPER2RUN_GIT_BIN` |
 | Docker | PATH 中 `docker`；Windows 找不到时回退到 `$env:ProgramFiles\Docker\Docker\resources\bin\docker.exe` | `PAPER2RUN_DOCKER_BIN` |
 | GitHub API | `https://api.github.com` | `PAPER2RUN_GITHUB_API_URL` |
 | GitHub Token | 不写入仓库 | `GITHUB_TOKEN` |
 
 Docker CLI 上下文默认读取 `DOCKER_CONFIG`（未设置时使用 `~/.docker`）；Paper2Run 只复制上下文元数据，不复制登录凭据。
+
+首次运行 DSH 前必须按第 4.3 节创建 `artifacts/dsh-home-sdk/.credentials.yaml`，填入自己的 DeepSeek API Key。该文件和整个 `artifacts/` 目录都不会提交到 Git。
 
 DSH 启动时会自动把项目 Node 目录注入子进程 PATH，不依赖系统 PATH 或 Codex 注入的 Node。
 
@@ -195,7 +207,7 @@ DSH 启动时会自动把项目 Node 目录注入子进程 PATH，不依赖系�
 .\scripts\setup_runtime.ps1 -NodePath "C:\path\to\node.exe"
 ```
 
-脚本会创建 `.venv`（如果不存在）、安装 Python 依赖、配置项目本地 Node、安装 DSH，并检查 Git 和 Docker。之后无需激活虚拟环境，直接调用 `.\.venv\Scripts\python.exe`。
+脚本会创建 `.venv`（如果不存在）、安装 Python 依赖、配置项目本地 Node、安装 DSH，并检查 Git 和 Docker。默认目录都相对于项目根目录解析，因此项目克隆到任何路径都可以直接使用；需要自定义 Python 或 Node 时传 `-PythonPath` / `-NodePath`。之后无需激活虚拟环境，直接调用 `.\.venv\Scripts\python.exe`。
 
 ### 3.2 手动安装 Python 环境
 
@@ -233,7 +245,7 @@ DSH 仍在 Developer Preview 阶段。
 .\scripts\setup_dsh.ps1 -NodePath "C:\path\to\node.exe"
 ```
 
-脚本会自动完成：
+脚本会自动完成（默认目录相对于项目根目录，可用 `-InstallDir`、`-DshHome`、`-WorkspaceDir`、`-NodePath` 覆盖）：
 
 - 将 Node.js 24.9+ 配置到 `artifacts/dsh-runtime/node/`
 - 创建本地 DSH 目录
