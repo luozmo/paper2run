@@ -20,14 +20,10 @@ from app.repo_discovery import GitHubRepoDiscovery
 from app.repo_inspection import RepositoryInspector
 from app.reporting import PaperReportRenderer
 from app.reproduction.agent import EnvironmentRepairAgent
-from app.reproduction.models import (
-    DatasetRequest,
-    EnvironmentPlan,
-    ExperimentSpec,
-    MountSpec,
-    ReproductionPlan,
-)
+from app.reproduction.dataset import DefaultDatasetProvider
+from app.reproduction.models import DatasetPlan, ReproductionPlan
 from app.reproduction.preflight import preflight_base_image
+from app.reproduction.spec_builder import DefaultExperimentSpecBuilder
 from app.reproduction.workflow import ReproductionModules, ReproductionWorkflow
 
 
@@ -104,6 +100,24 @@ def _brief(value: object, limit: int = 240) -> str:
     if len(text) > limit:
         return text[: limit - 3] + "..."
     return text
+
+
+def _describe_dataset_plan(plan: DatasetPlan | None) -> str | None:
+    if plan is None:
+        return None
+    if plan.mode == "download":
+        target = plan.filename or "由 URL 推导文件名"
+        return _brief(f"下载 {plan.source_url} → {target}", 180)
+    if plan.mode == "local":
+        if plan.expected_files:
+            return _brief(
+                "本地目录，需包含：" + "、".join(plan.expected_files),
+                180,
+            )
+        if plan.filename:
+            return f"本地文件：{plan.filename}"
+        return "本地数据，需提前准备"
+    return "仓库自带或自动生成"
 
 
 def _stdin_is_interactive() -> bool:
@@ -235,109 +249,187 @@ def _make_repo_selector(
 def _make_plan_reviewer(
     reporter: ProgressReporter,
 ) -> Callable[[ReproductionPlan], PlanReviewDecision]:
-    """Display a reproduction plan and return approval or revision feedback."""
+    """Display ranked candidate experiments and return approval or feedback."""
 
     def review(plan: ReproductionPlan) -> PlanReviewDecision:
+        candidates = sorted(
+            plan.experiment_candidates,
+            key=lambda item: item.recommendation_score,
+            reverse=True,
+        )
         reporter.record(
             "人工确认",
-            f"等待用户确认复现计划：{plan.experiment_name}",
+            f"等待用户确认复现计划，候选实验 {len(candidates)} 个",
         )
-        lines = [
-            "",
-            "[复现计划确认] DSH 拟定的复现计划：",
-            f"  实验：{plan.experiment_name}",
-            f"  数据集：{plan.dataset or '未指定'}",
-            (
-                f"  指标：{plan.metric.name} = "
-                f"{plan.metric.paper_value_text}"
-            ),
-            f"  容差：±{plan.tolerance_relative * 100:.1f}%",
-            f"  选择理由：{_brief(plan.selection_reason, 220)}",
-            f"  成功标准：{_brief(plan.success_definition, 280)}",
-        ]
-        if plan.steps:
-            lines.append("  主要步骤：")
-            for step in plan.steps[:5]:
-                lines.append(f"    - {step.id}：{_brief(step.goal, 130)}")
-        if plan.risks:
-            lines.append("  主要风险：")
-            for risk in plan.risks[:4]:
-                lines.append(f"    - {_brief(risk, 150)}")
-        lines.append("")
-        lines.append(
-            "输入 y 确认并继续生成环境方案，输入 n 停止，"
-            "或直接输入修改意见让 DSH 重新生成："
-        )
+        lines = ["", "[复现计划确认] DSH 生成的候选实验（按推荐度排序）："]
+        if candidates:
+            for index, candidate in enumerate(candidates, 1):
+                selected_id = (
+                    plan.selected_experiment_id
+                    or candidates[0].candidate_id
+                )
+                marker = "（当前推荐）" if candidate.candidate_id == selected_id else ""
+                lines.append(
+                    f"  {index}. [{candidate.recommendation_score:.2f}] "
+                    f"{candidate.experiment_name}{marker}"
+                )
+                details: list[str] = []
+                if candidate.dataset:
+                    details.append(f"数据集：{candidate.dataset}")
+                dataset_plan_text = _describe_dataset_plan(
+                    candidate.dataset_plan
+                )
+                if dataset_plan_text:
+                    details.append(f"数据准备：{dataset_plan_text}")
+                if candidate.model:
+                    details.append(f"模型：{candidate.model}")
+                if candidate.configuration:
+                    details.append(_brief(candidate.configuration, 120))
+                details.append(
+                    f"指标：{candidate.metric.name} = "
+                    f"{candidate.metric.paper_value_text}"
+                )
+                lines.append("     " + "｜".join(details))
+                lines.append(
+                    "     推荐理由："
+                    + _brief(candidate.recommendation_reason, 180)
+                )
+            lines.extend(
+                [
+                    f"  容差：±{plan.tolerance_relative * 100:.1f}%",
+                    f"  成功标准：{_brief(plan.success_definition, 280)}",
+                    "",
+                    (
+                        "输入 y 选择第 1 个推荐实验，输入编号选择其他候选，"
+                        "输入 n 停止，或直接输入修改意见让 DSH 重新生成："
+                    ),
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"  实验：{plan.experiment_name}",
+                    f"  数据集：{plan.dataset or '未指定'}",
+                    (
+                        "  数据准备："
+                        + (
+                            _describe_dataset_plan(plan.dataset_plan)
+                            or "未声明"
+                        )
+                    ),
+                    f"  指标：{plan.metric.name} = {plan.metric.paper_value_text}",
+                    f"  容差：±{plan.tolerance_relative * 100:.1f}%",
+                    f"  选择理由：{_brief(plan.selection_reason, 220)}",
+                    f"  成功标准：{_brief(plan.success_definition, 280)}",
+                    "",
+                    (
+                        "输入 y 确认并继续生成环境方案，输入 n 停止，"
+                        "或直接输入修改意见让 DSH 重新生成："
+                    ),
+                ]
+            )
         print("\n".join(lines), file=sys.stderr, flush=True)
-        print("> ", end="", file=sys.stderr, flush=True)
-        try:
-            line = sys.stdin.readline()
-        except (KeyboardInterrupt, EOFError, OSError):
-            print("", file=sys.stderr, flush=True)
-            reporter.record("人工确认", "用户取消复现计划确认")
-            return PlanReviewDecision("stop")
-        if not line:
-            print("", file=sys.stderr, flush=True)
-            reporter.record("人工确认", "用户取消复现计划确认（无输入）")
-            return PlanReviewDecision("stop")
 
-        text_value = line.strip()
-        lowered = text_value.casefold()
-        if not text_value or lowered in {"n", "no", "停止", "/stop"}:
-            reporter.record("人工确认", "用户停止复现计划")
-            return PlanReviewDecision("stop")
-        if lowered in {"y", "yes", "确认", "是"}:
+        while True:
+            print("> ", end="", file=sys.stderr, flush=True)
+            try:
+                line = sys.stdin.readline()
+            except (KeyboardInterrupt, EOFError, OSError):
+                print("", file=sys.stderr, flush=True)
+                reporter.record("人工确认", "用户取消复现计划确认")
+                return PlanReviewDecision("stop")
+            if not line:
+                print("", file=sys.stderr, flush=True)
+                reporter.record("人工确认", "用户取消复现计划确认（无输入）")
+                return PlanReviewDecision("stop")
+
+            text_value = line.strip()
+            lowered = text_value.casefold()
+            if not text_value or lowered in {"n", "no", "停止", "/stop"}:
+                reporter.record("人工确认", "用户停止复现计划")
+                return PlanReviewDecision("stop")
+            if lowered in {"y", "yes", "确认", "是"}:
+                selected_id = (
+                    plan.selected_experiment_id
+                    or (candidates[0].candidate_id if candidates else None)
+                )
+                reporter.record(
+                    "人工确认",
+                    f"已确认复现计划：{plan.experiment_name}",
+                )
+                return PlanReviewDecision(
+                    "approve",
+                    selected_experiment_id=selected_id,
+                )
+            if candidates and text_value.isdigit():
+                index = int(text_value)
+                if 1 <= index <= len(candidates):
+                    chosen = candidates[index - 1]
+                    reporter.record(
+                        "人工确认",
+                        f"已选择复现实验：{chosen.experiment_name}",
+                    )
+                    return PlanReviewDecision(
+                        "approve",
+                        selected_experiment_id=chosen.candidate_id,
+                    )
+                print(
+                    f"编号必须在 1 到 {len(candidates)} 之间。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+
             reporter.record(
                 "人工确认",
-                f"已确认复现计划：{plan.experiment_name}",
+                f"用户要求修改复现计划：{text_value}",
             )
-            return PlanReviewDecision("approve")
-
-        reporter.record("人工确认", f"用户要求修改复现计划：{text_value}")
-        return PlanReviewDecision("revise", text_value)
+            return PlanReviewDecision("revise", text_value)
 
     return review
 
 
-def _build_reproduction_modules() -> ReproductionModules:
-    """Composition root for runtime modules; replace None values as modules land."""
-    return ReproductionModules()
-
-
-def _build_experiment_spec(
-    *,
-    reproduction_plan: ReproductionPlan,
-    environment_plan: EnvironmentPlan,
-    image_tag: str,
-    repository_path: Path,
-) -> ExperimentSpec:
-    dataset_request = None
-    if reproduction_plan.dataset:
-        safe_name = re.sub(
-            r"[^A-Za-z0-9_.-]+",
-            "_",
-            reproduction_plan.dataset,
-        ).strip("_") or "dataset"
-        dataset_request = DatasetRequest(
-            name=reproduction_plan.dataset,
-            target_relative_path=f"dataset/{safe_name}",
-        )
-    return ExperimentSpec(
-        experiment_name=reproduction_plan.experiment_name,
-        image_tag=image_tag,
-        workdir=environment_plan.workdir,
-        dataset_request=dataset_request,
-        smoke_commands=list(environment_plan.smoke_commands),
-        experiment_command=None,
-        metric_targets=[reproduction_plan.metric],
-        mounts=[
-            MountSpec(
-                host_path=str(repository_path.resolve()),
-                container_path=environment_plan.workdir,
-            )
-        ],
-        environment=dict(environment_plan.environment_variables),
+def _select_reproduction_candidate(
+    plan: ReproductionPlan,
+    candidate_id: str,
+) -> ReproductionPlan:
+    candidates = plan.experiment_candidates
+    candidate = next(
+        (item for item in candidates if item.candidate_id == candidate_id),
+        None,
     )
+    if candidate is None:
+        raise HumanReviewCancelled(
+            f"选择的实验不存在：{candidate_id}"
+        )
+    selected_dataset_plan = candidate.dataset_plan
+    if (
+        selected_dataset_plan is None
+        and candidate.dataset == plan.dataset
+    ):
+        selected_dataset_plan = plan.dataset_plan
+    update: dict[str, object] = {
+        "selected_experiment_id": candidate_id,
+        "experiment_name": candidate.experiment_name,
+        "dataset": candidate.dataset,
+        "dataset_plan": selected_dataset_plan,
+        "selection_reason": candidate.recommendation_reason,
+        "metric": candidate.metric,
+    }
+    if candidate.risks:
+        update["risks"] = list(
+            dict.fromkeys([*candidate.risks, *plan.risks])
+        )
+    return plan.model_copy(update=update)
+
+
+def _build_reproduction_modules() -> ReproductionModules:
+    """Composition root for runtime reproduction modules."""
+    return ReproductionModules(
+        spec_builder=DefaultExperimentSpecBuilder(),
+        dataset=DefaultDatasetProvider(),
+    )
+
 
 
 def _print_summary(
@@ -482,6 +574,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 decision = plan_reviewer(reproduction_plan)
                 if decision.action == "approve":
+                    if (
+                        decision.selected_experiment_id
+                        and reproduction_plan.experiment_candidates
+                    ):
+                        reproduction_plan = _select_reproduction_candidate(
+                            reproduction_plan,
+                            decision.selected_experiment_id,
+                        )
+                        (
+                            workspace
+                            / "planning"
+                            / "reproduction_plan.json"
+                        ).write_text(
+                            reproduction_plan.model_dump_json(indent=2),
+                            encoding="utf-8",
+                        )
+                        reporter.record(
+                            "人工确认",
+                            "已选定复现实验："
+                            f"{reproduction_plan.experiment_name}"
+                            f"（{reproduction_plan.selected_experiment_id}）",
+                        )
                     break
                 if decision.action == "stop":
                     raise HumanReviewCancelled("用户未确认复现计划")
@@ -629,11 +743,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                             )
                         )
                         if experiment_spec is None:
-                            experiment_spec = _build_experiment_spec(
-                                reproduction_plan=reproduction_plan,
-                                environment_plan=environment_plan,
-                                image_tag=image_tag,
-                                repository_path=context.repository_path,
+                            raise RuntimeError(
+                                "ReproductionWorkflow 未配置 "
+                                "ExperimentSpecBuilder"
                             )
                         reporter.report(
                             "实验执行",

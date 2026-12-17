@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
+from pathlib import PurePosixPath
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.models import Evidence, RepoOfficialStatus
 
@@ -40,6 +49,152 @@ class PlanStep(BaseModel):
     status: PlanStepStatus = PlanStepStatus.PENDING
 
 
+_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalize_dataset_relative_path(value: str) -> str:
+    normalized = value.strip().replace("\\", "/")
+    if not normalized:
+        raise ValueError("expected_files 不能包含空路径")
+    if (
+        normalized.startswith("/")
+        or _DRIVE_PREFIX.match(normalized)
+        or ":" in normalized
+    ):
+        raise ValueError(
+            "expected_files 必须是数据集目录内的相对路径"
+        )
+    path = PurePosixPath(normalized)
+    if ".." in path.parts:
+        raise ValueError("expected_files 不能包含上级目录")
+    normalized = str(path)
+    if not normalized or normalized == ".":
+        raise ValueError(
+            "expected_files 必须是文件或子目录路径"
+        )
+    return normalized
+
+
+class DatasetPlan(BaseModel):
+    """Declare how the selected dataset should be prepared."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["download", "local", "repository"]
+    source_url: str | None = None
+    filename: str | None = None
+    expected_files: list[str] = Field(default_factory=list)
+    expected_sha256: str | None = None
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+        ):
+            raise ValueError(
+                "source_url 必须是有效的 HTTP/HTTPS 地址"
+            )
+        return normalized
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if (
+            "/" in normalized
+            or "\\" in normalized
+            or ":" in normalized
+            or normalized in {".", ".."}
+        ):
+            raise ValueError(
+                "filename 只能是单个文件名，不能包含路径"
+            )
+        return normalized
+
+    @field_validator("expected_files")
+    @classmethod
+    def validate_expected_files(cls, value: list[str]) -> list[str]:
+        normalized_files: list[str] = []
+        for item in value:
+            normalized = _normalize_dataset_relative_path(item)
+            if normalized not in normalized_files:
+                normalized_files.append(normalized)
+        return normalized_files
+
+    @field_validator("expected_sha256")
+    @classmethod
+    def validate_expected_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not normalized:
+            return None
+        if not _SHA256_PATTERN.fullmatch(normalized):
+            raise ValueError(
+                "expected_sha256 必须是 64 位十六进制 SHA256"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_mode_consistency(self) -> DatasetPlan:
+        if self.mode == "download":
+            if self.source_url is None:
+                raise ValueError(
+                    "download 模式必须提供 source_url"
+                )
+            if self.expected_files:
+                raise ValueError(
+                    "download 模式仅支持单文件，expected_files 必须为空"
+                )
+        elif self.mode == "local":
+            if self.source_url is not None:
+                raise ValueError(
+                    "local 模式不能提供 source_url"
+                )
+            if self.filename and self.expected_files:
+                raise ValueError(
+                    "local 模式不能同时指定 filename 和 expected_files"
+                )
+        else:
+            if (
+                self.source_url is not None
+                or self.filename is not None
+                or self.expected_files
+                or self.expected_sha256 is not None
+            ):
+                raise ValueError(
+                    "repository 模式不能填写下载或文件校验字段"
+                )
+        return self
+
+class ExperimentCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid", use_enum_values=True)
+
+    candidate_id: str = Field(min_length=1)
+    experiment_name: str = Field(min_length=1)
+    dataset: str | None = None
+    dataset_plan: DatasetPlan | None = None
+    model: str | None = None
+    configuration: str | None = None
+    metric: MetricTarget
+    recommendation_score: float = Field(ge=0.0, le=1.0)
+    recommendation_reason: str = Field(min_length=1)
+    risks: list[str] = Field(default_factory=list)
+
+
 class ReproductionPlan(BaseModel):
     model_config = ConfigDict(extra="forbid", use_enum_values=True)
 
@@ -50,8 +205,13 @@ class ReproductionPlan(BaseModel):
     repository_status: RepoOfficialStatus
     experiment_name: str = Field(min_length=1)
     dataset: str | None = None
+    dataset_plan: DatasetPlan | None = None
     selection_reason: str = Field(min_length=1)
     metric: MetricTarget
+    experiment_candidates: list[ExperimentCandidate] = Field(
+        default_factory=list
+    )
+    selected_experiment_id: str | None = None
     tolerance_relative: float = Field(gt=0, le=0.25)
     tolerance_reason: str = Field(min_length=1)
     success_definition: str = Field(min_length=1)

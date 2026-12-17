@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sys
@@ -18,6 +19,7 @@ from app.models import (
 )
 from app.reproduction.models import (
     BaseImagePreflightResult,
+    ExperimentCandidate,
     EnvironmentBuildResult,
     EnvironmentPlan,
     ReproductionPlan,
@@ -77,6 +79,11 @@ class FakeAgent:
             repository_status="likely_official",
             experiment_name="minimal local experiment",
             dataset="tiny",
+            dataset_plan={
+                "mode": "download",
+                "source_url": "https://example.test/tiny.csv",
+                "filename": "tiny.csv",
+            },
             selection_reason="local test",
             metric={
                 "name": "test_mse",
@@ -513,6 +520,9 @@ def test_main_run_experiment_wires_reproduction_workflow(
     capsys,
 ) -> None:
     pdf_path, workspace = _prepare_cli_case(tmp_path, monkeypatch)
+    dataset_path = workspace / "dataset" / "tiny.csv"
+    dataset_path.parent.mkdir(parents=True)
+    dataset_path.write_bytes(b"x,y\n1,2\n")
 
     assert run_paper_module.main(
         [
@@ -533,10 +543,128 @@ def test_main_run_experiment_wires_reproduction_workflow(
     assert payload["status"] == "incomplete"
     statuses = {stage["stage"]: stage["status"] for stage in payload["stages"]}
     assert statuses == {
-        "dataset": "not_configured",
+        "dataset": "completed",
         "smoke_test": "not_configured",
         "experiment": "not_configured",
         "metrics": "not_configured",
         "evaluation": "not_configured",
         "report": "not_configured",
     }
+    assert payload["dataset"]["status"] == "available"
+    assert payload["dataset"]["source"] == "local"
+    assert payload["dataset"]["sha256"] == hashlib.sha256(
+        b"x,y\n1,2\n"
+    ).hexdigest()
+    assert Path(payload["dataset"]["local_path"]).name == "tiny.csv"
+    saved_plan = json.loads(
+        (workspace / "planning" / "reproduction_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved_plan["dataset_plan"]["mode"] == "download"
+    assert saved_plan["dataset_plan"]["filename"] == "tiny.csv"
+
+def test_plan_reviewer_lists_ranked_candidates_and_selects_by_number(
+    monkeypatch,
+    capsys,
+) -> None:
+    metric_a = {
+        "name": "MSE",
+        "paper_value": 0.082,
+        "paper_value_text": "0.082",
+        "evidence": [{"locator": "Table 2", "quote": "0.082"}],
+    }
+    metric_b = {
+        "name": "MSE",
+        "paper_value": 0.056,
+        "paper_value_text": "0.056",
+        "evidence": [{"locator": "Table 9", "quote": "0.056"}],
+    }
+    plan = ReproductionPlan(
+        paper_title="Test Paper",
+        repository_url="https://github.com/example/repo",
+        repository_status="likely_official",
+        experiment_name="Exchange-Rate Linear T=96",
+        dataset="Exchange-Rate",
+        selection_reason="smallest reliable experiment",
+        metric=metric_a,
+        experiment_candidates=[
+            ExperimentCandidate(
+                candidate_id="E1",
+                experiment_name="Exchange-Rate Linear T=96",
+                dataset="Exchange-Rate",
+                dataset_plan={
+                    "mode": "download",
+                    "source_url": "https://example.test/exchange.csv",
+                    "filename": "exchange.csv",
+                },
+                model="Linear",
+                configuration="seq_len=336, pred_len=96",
+                metric=metric_a,
+                recommendation_score=0.9,
+                recommendation_reason="small and reliable",
+            ),
+            ExperimentCandidate(
+                candidate_id="E2",
+                experiment_name="ETTh1 DLinear T=96",
+                dataset="ETTh1",
+                dataset_plan={
+                    "mode": "download",
+                    "source_url": "https://example.test/etth1.csv",
+                    "filename": "etth1.csv",
+                },
+                model="DLinear",
+                configuration="seq_len=336, pred_len=96",
+                metric=metric_b,
+                recommendation_score=0.6,
+                recommendation_reason="larger dataset",
+                risks=["candidate risk"],
+            ),
+        ],
+        selected_experiment_id="E1",
+        tolerance_relative=0.1,
+        tolerance_reason="test tolerance",
+        success_definition="obtain metric",
+        steps=[{"id": "S1", "goal": "run experiment"}],
+        risks=["base risk"],
+    )
+    monkeypatch.setattr(sys, "stdin", FakeTTY("2\n"))
+    reporter = run_paper_module.ProgressReporter(stream=io.StringIO())
+
+    decision = run_paper_module._make_plan_reviewer(reporter)(plan)
+
+    captured = capsys.readouterr()
+    assert "1. [0.90]" in captured.err
+    assert "2. [0.60]" in captured.err
+    assert "ETTh1 DLinear T=96" in captured.err
+    assert (
+        "数据准备：下载 https://example.test/etth1.csv → etth1.csv"
+        in captured.err
+    )
+    assert decision.action == "approve"
+    assert decision.selected_experiment_id == "E2"
+
+    selected = run_paper_module._select_reproduction_candidate(plan, "E2")
+    assert selected.selected_experiment_id == "E2"
+    assert selected.experiment_name == "ETTh1 DLinear T=96"
+    assert selected.dataset == "ETTh1"
+    assert selected.dataset_plan is not None
+    assert selected.dataset_plan.source_url == (
+        "https://example.test/etth1.csv"
+    )
+    assert selected.metric.paper_value == 0.056
+    assert selected.risks == ["candidate risk", "base risk"]
+
+def test_reproduction_modules_register_spec_builder_and_dataset_provider() -> None:
+    modules = run_paper_module._build_reproduction_modules()
+
+    assert isinstance(
+        modules.spec_builder,
+        run_paper_module.DefaultExperimentSpecBuilder,
+    )
+    assert isinstance(
+        modules.dataset,
+        run_paper_module.DefaultDatasetProvider,
+    )
+    assert modules.dataset is not None
+    modules.dataset.close()

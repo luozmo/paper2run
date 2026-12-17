@@ -1,11 +1,13 @@
 """Reproduction planning models and services."""
 
 from app.reproduction.models import (
+    DatasetPlan,
     DatasetRequest,
     DatasetResult,
     EnvironmentBuildResult,
     EnvironmentPlan,
     EnvironmentRepairResult,
+    ExperimentCandidate,
     ExperimentSpec,
     MetricObservation,
     MetricComparison,
@@ -24,11 +26,13 @@ from app.reproduction.models import (
 from app.reproduction.workflow import ReproductionModules, ReproductionWorkflow
 
 __all__ = [
+    "DatasetPlan",
     "DatasetRequest",
     "DatasetResult",
     "EnvironmentBuildResult",
     "EnvironmentPlan",
     "EnvironmentRepairResult",
+    "ExperimentCandidate",
     "ExperimentSpec",
     "MetricObservation",
     "MetricComparison",

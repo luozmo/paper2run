@@ -8,10 +8,10 @@
 | 仓库发现 | `app/repo_discovery/` | GitHub 检索、仓库获取、候选排序和官方状态判断 |
 | 仓库检查 | `app/repo_inspection/` | 依赖、入口、运行命令、源码参数解析和实验条件比较 |
 | 复现环境 | `app/reproduction/agent.py`、`builder.py`、`preflight.py`、`docker_config.py`、`verifier.py` | 基础镜像预检、Dockerfile 修复 Agent、Docker 构建和验证 |
-| 数据准备 | `app/reproduction/dataset.py`（待实现） | `DatasetProvider` 实现：获取、校验和放置数据集 |
+| 数据准备 | `app/reproduction/dataset.py` | `DatasetProvider` 实现：本地/HTTP 数据获取、路径安全、校验和放置 |
 | 沙箱执行 | `app/reproduction/runner.py`（待实现） | `SandboxRunner` 实现：受控执行 Smoke Test 和实验命令 |
 | 指标与判定 | `app/reproduction/metrics.py`、`evaluator.py`（待实现） | `MetricExtractor` 与 `ReproductionEvaluator` 实现 |
-| 命令规格 | `app/reproduction/spec_builder.py`（待实现） | `ExperimentSpecBuilder` 实现：把计划转换为可执行 `ExperimentSpec` |
+| 命令规格 | `app/reproduction/spec_builder.py` | `ExperimentSpecBuilder` 实现：把 `dataset_plan` 转为 `DatasetRequest` 并组装 `ExperimentSpec`（实验命令筛选待补） |
 | 报告生成 | `app/reporting/` | 分析报告和复现结果报告渲染 |
 
 每个人只修改自己负责的目录。跨目录修改必须先沟通，由对应负责人完成。
@@ -135,7 +135,9 @@ ReproductionModules(
 
 未接入的模块返回 `not_configured`；阶段失败时，依赖它的后续阶段会标记为 `skipped`，不能伪造成功。
 
-`ExperimentSpecBuilder` 目前只定义了协议。它负责把 `ReproductionPlan`、`RepoInspectionResult.run_commands` 和 `EnvironmentPlan` 转换成 `ExperimentSpec`，但具体命令筛选和参数适配逻辑尚未实现。
+`DatasetProvider` 已实现于 `app/reproduction/dataset.py`，默认支持工作区内本地文件/目录校验、HTTP(S) 文件下载、SHA256 和 CSV/TSV 行列数记录；目录型数据集需提前准备好 `expected_files`，暂不自动下载归档。
+
+`ReproductionPlan` 和 `ExperimentCandidate` 已支持 `dataset_plan`，由 DSH 声明 `download`、`local` 或 `repository` 三种数据准备方式。`DefaultExperimentSpecBuilder` 已实现于 `app/reproduction/spec_builder.py`，负责把 `dataset_plan` 转为 `DatasetRequest` 并组装基础 `ExperimentSpec`；`experiment_command` 的自动筛选仍待后续模块实现。
 
 ## 六、测试要求
 

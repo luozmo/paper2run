@@ -227,6 +227,50 @@ class PaperAnalysisAgent:
         )
         payload = extract_json_object(response)
         plan = ReproductionPlan.model_validate(payload)
+        if plan.experiment_candidates:
+            ordered = sorted(
+                plan.experiment_candidates,
+                key=lambda item: item.recommendation_score,
+                reverse=True,
+            )
+            candidate_ids = {item.candidate_id for item in ordered}
+            selected_id = (
+                plan.selected_experiment_id
+                if plan.selected_experiment_id in candidate_ids
+                else ordered[0].candidate_id
+            )
+            selected = next(
+                item for item in ordered if item.candidate_id == selected_id
+            )
+            selected_dataset_plan = selected.dataset_plan
+            if (
+                selected_dataset_plan is None
+                and plan.dataset_plan is not None
+                and selected.dataset == plan.dataset
+            ):
+                selected_dataset_plan = plan.dataset_plan
+                ordered = [
+                    item.model_copy(
+                        update={"dataset_plan": selected_dataset_plan}
+                    )
+                    if item.candidate_id == selected_id
+                    else item
+                    for item in ordered
+                ]
+            update: dict[str, object] = {
+                "experiment_candidates": ordered,
+                "selected_experiment_id": selected_id,
+                "experiment_name": selected.experiment_name,
+                "dataset": selected.dataset,
+                "dataset_plan": selected_dataset_plan,
+                "selection_reason": selected.recommendation_reason,
+                "metric": selected.metric,
+            }
+            if selected.risks:
+                update["risks"] = list(
+                    dict.fromkeys([*selected.risks, *plan.risks])
+                )
+            plan = plan.model_copy(update=update)
 
         (output_dir / "reproduction_plan.json").write_text(
             plan.model_dump_json(indent=2),
@@ -249,7 +293,10 @@ class PaperAnalysisAgent:
 
         prompt = self.prompt_loader.render_task(
             "plan_environment",
-            reproduction_plan=reproduction_plan.model_dump(mode="json"),
+            reproduction_plan=reproduction_plan.model_dump(
+                mode="json",
+                exclude={"experiment_candidates"},
+            ),
             repository_path=str(repository_path),
             repository_inspection=repository_inspection.model_dump(
                 mode="json"

@@ -16,3 +16,4 @@ class PlanReviewDecision:
 
     action: Literal["approve", "revise", "stop"]
     feedback: str | None = None
+    selected_experiment_id: str | None = None
