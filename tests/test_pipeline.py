@@ -228,3 +228,31 @@ def test_pipeline_stops_when_repository_selection_is_cancelled(
             paper_text="Full paper text",
             output_dir=tmp_path,
         )
+
+
+
+def test_pipeline_reuses_cached_repository_inspection(tmp_path: Path) -> None:
+    cached = RepoInspectionResult(
+        repo_url="https://github.com/example/repo",
+        run_commands=["python cached.py"],
+    )
+
+    class NoInspectInspector(FakeInspector):
+        def inspect(self, *, repo_url: str, repository_path: Path):
+            raise AssertionError("inspector should not be called on cache hit")
+
+    pipeline = Paper2RunPipeline(
+        discovery=FakeDiscovery(),
+        inspector=NoInspectInspector(),
+        renderer=FakeRenderer(),
+        inspection_loader=lambda repo_url, repository_path: cached,
+    )
+
+    report, _ = pipeline.run(
+        paper=PaperReport(paper=PaperMetadata(title="Example Paper")),
+        paper_text="Full paper text",
+        output_dir=tmp_path,
+    )
+
+    assert report.repo_inspection is cached
+    assert report.repo_inspection.run_commands == ["python cached.py"]

@@ -538,3 +538,37 @@ def test_dataset_plan_rejects_unsafe_or_inconsistent_values(
 ) -> None:
     with pytest.raises(ValidationError):
         DatasetPlan.model_validate(payload)
+
+
+
+def test_rank_matches_descriptive_dataset_and_model_with_data_option(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "main").mkdir()
+    (tmp_path / "main" / "1d_regression.py").touch()
+    plan = _plan(dataset="1D Sines（合成数据）")
+    plan = ReproductionPlan.model_validate({
+        **plan.model_dump(),
+        "selected_experiment_id": "e1",
+        "experiment_candidates": [{
+            "candidate_id": "e1",
+            "experiment_name": "1D Sines 上 NDP 的 1D 回归复现",
+            "dataset": "1D Sines（合成数据）",
+            "model": "NDP（--model ndp）",
+            "configuration": "1D 回归；30 epochs；batch size 5",
+            "metric": plan.metric,
+            "recommendation_score": 1,
+            "recommendation_reason": "smallest reproducible experiment",
+        }],
+    })
+    expected = (
+        "python -m main.1d_regression --model ndp "
+        "--exp_name ndp_sine --data sine --epochs 30"
+    )
+    commands = [
+        "python -m main.1d_regression --model ndp --data linear --epochs 30",
+        "python -m main.1d_regression --model np --data sine --epochs 30",
+        expected,
+    ]
+
+    assert rank_commands(plan, commands, tmp_path) == [expected.split()]

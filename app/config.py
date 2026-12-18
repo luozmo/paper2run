@@ -21,6 +21,9 @@ def _env_path(name: str, default: Path) -> Path:
     return Path(value).expanduser().resolve()
 
 
+CACHE_DIR = _env_path("PAPER2RUN_CACHE_DIR", ARTIFACTS_DIR / "cache")
+
+
 def _discover_docker_bin() -> str:
     in_path = shutil.which("docker")
     if in_path:

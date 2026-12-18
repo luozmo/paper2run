@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -12,6 +13,8 @@ import pytest
 from app.dsh_agent import PaperAnalysisRun
 from app.models import (
     Evidence,
+    PdfDocument,
+    PdfPage,
     EvidenceKind,
     ExperimentCategory,
     ExperimentParameter,
@@ -29,6 +32,7 @@ from app.reproduction.models import (
     ReproductionPlan,
     RunResult,
 )
+from app.prompt_loader import PromptLoader
 from app.reproduction import agent as reproduction_agent_module
 from scripts import run_paper as run_paper_module
 
@@ -40,6 +44,13 @@ class FakeAgent:
         agent_actions: list[dict] | None = None,
     ) -> None:
         self.analysis = analysis
+        self.model = "test-model"
+        self.provider = "test-provider"
+        self.max_tokens = 1024
+        self.prompt_loader = PromptLoader()
+        self.analyze_calls = 0
+        self.plan_calls = 0
+        self.environment_plan_calls = 0
         self.plan_feedback_calls: list[str | None] = []
         self.previous_plan_calls: list[ReproductionPlan | None] = []
         self.agent_actions = iter(
@@ -52,6 +63,15 @@ class FakeAgent:
             ]
         )
 
+    def resolve_job_id(self, job_id: str | None = None) -> str:
+        return job_id or "cli-job"
+
+    def create_workspace(self, job_id: str | None = None) -> tuple[str, Path]:
+        job = job_id or "cli-job"
+        workspace = self.analysis.workspace
+        workspace.mkdir(parents=True, exist_ok=True)
+        return job, workspace
+
     def analyze_pdf_with_context(
         self,
         pdf_path: Path,
@@ -60,6 +80,7 @@ class FakeAgent:
     ) -> PaperAnalysisRun:
         assert pdf_path.is_file()
         assert job_id == "cli-job"
+        self.analyze_calls += 1
         return self.analysis
 
     def plan_reproduction(
@@ -74,6 +95,7 @@ class FakeAgent:
         previous_plan: ReproductionPlan | None = None,
         session_id: str | None = None,
     ) -> ReproductionPlan:
+        self.plan_calls += 1
         self.plan_feedback_calls.append(human_feedback)
         self.previous_plan_calls.append(previous_plan)
         output_dir = Path(output_dir)
@@ -121,6 +143,7 @@ class FakeAgent:
         output_dir: Path,
         device: str = "cpu",
     ) -> EnvironmentPlan:
+        self.environment_plan_calls += 1
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         plan = EnvironmentPlan(
@@ -179,6 +202,7 @@ def _prepare_cli_case(
     agent_holder: list[FakeAgent] | None = None,
     preselected_repo_url: str | None = None,
 ) -> tuple[Path, Path]:
+    monkeypatch.setenv("PAPER2RUN_CACHE_DIR", str(tmp_path / "cache"))
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / "requirements.txt").write_text(
@@ -362,6 +386,86 @@ def test_repo_selector_explains_priority_and_preserves_controls(monkeypatch, cap
     output = capsys.readouterr().err
     assert "排序分 1.100" in output and "判定置信度" in output
     assert "team/code（推荐）" in output
+
+
+
+
+def test_main_reuses_paper_cache_without_calling_dsh_again(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    holder: list[FakeAgent] = []
+    pdf_path, workspace = _prepare_cli_case(
+        tmp_path,
+        monkeypatch,
+        agent_holder=holder,
+    )
+    monkeypatch.setattr(sys, "stdin", FakeTTY(""))
+    args = [
+        str(pdf_path),
+        "--job-id",
+        "cli-job",
+        "--repo-url",
+        "https://github.com/example/local-repo",
+    ]
+
+    assert run_paper_module.main(args) == 0
+    agent = holder[0]
+    assert agent.analyze_calls == 1
+
+    shutil.rmtree(workspace / "report")
+    capsys.readouterr()
+    assert run_paper_module.main(args) == 0
+
+    captured = capsys.readouterr()
+    assert agent.analyze_calls == 1
+    assert "复用论文分析缓存" in captured.err
+
+
+
+def test_main_reuses_cached_plan_and_environment_without_dsh(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    holder: list[FakeAgent] = []
+    pdf_path, workspace = _prepare_cli_case(
+        tmp_path,
+        monkeypatch,
+        agent_holder=holder,
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(
+        run_paper_module,
+        "repository_commit",
+        lambda _: "commit-test-1",
+    )
+    args = [
+        str(pdf_path),
+        "--job-id",
+        "cli-job",
+        "--repo-url",
+        "https://github.com/example/local-repo",
+        "--plan-reproduction",
+    ]
+
+    assert run_paper_module.main(args) == 0
+    agent = holder[0]
+    assert agent.plan_calls == 1
+    assert agent.environment_plan_calls == 1
+
+    for name in ("report", "planning", "environment"):
+        shutil.rmtree(workspace / name)
+    capsys.readouterr()
+    assert run_paper_module.main(args) == 0
+
+    captured = capsys.readouterr()
+    assert agent.plan_calls == 1
+    assert agent.environment_plan_calls == 1
+    assert "复用论文分析缓存" in captured.err
+    assert "复用缓存的 planning/reproduction_plan.json" in captured.err
+    assert "复用缓存的环境方案和 Dockerfile" in captured.err
 
 
 def test_main_explicit_repo_url_skips_confirmation(

@@ -184,6 +184,7 @@ Get-ChildItem "$env:ProgramFiles\Docker" -Recurse -Filter docker.exe -ErrorActio
 | Docker | PATH 中 `docker`；Windows 找不到时回退到 `$env:ProgramFiles\Docker\Docker\resources\bin\docker.exe` | `PAPER2RUN_DOCKER_BIN` |
 | GitHub API | `https://api.github.com` | `PAPER2RUN_GITHUB_API_URL` |
 | GitHub Token | 不写入仓库 | `GITHUB_TOKEN` |
+| 缓存目录 | `artifacts/cache` | `PAPER2RUN_CACHE_DIR` |
 
 Docker CLI 上下文默认读取 `DOCKER_CONFIG`（未设置时使用 `~/.docker`）；Paper2Run 只复制上下文元数据，不复制登录凭据。
 
@@ -405,6 +406,29 @@ refs:
 
 1. **仓库选择确认**：自动发现候选仓库后、克隆之前显示前 10 个候选及其状态和置信度。即使 DSH 从论文中识别到了仓库地址，也仍会进入确认；只有显式传入 `--repo-url` 才跳过。输入 `y` 使用推荐仓库，输入编号选择其他候选，输入 `n` 停止。
 2. **复现计划确认**：DSH 会把所有可复现候选实验写入 `experiment_candidates`，按推荐度从高到低排序。命令行默认只显示简洁的一行候选列表（编号、推荐度和实验名）。输入编号只查看该候选详情（数据集、数据准备、模型、配置、论文指标与证据、推荐理由和风险），不会直接确认；输入 `b` 返回候选列表，输入 `y` 在列表页确认第 1 个推荐实验、在详情页确认当前查看的实验，输入 `n` 停止，或直接输入修改意见；系统会把上一版计划和意见交回 DSH 重新生成，最多修订 3 次。选择结果会更新 `reproduction_plan.json` 中的 `selected_experiment_id` 和顶层实验字段。
+
+### 论文、仓库和计划缓存
+
+相同内容的 PDF（按文件 SHA256 判断）默认复用之前的结果，不再重复调用 DSH：
+
+- 论文文本和 `PaperReport`；
+- 相同仓库 commit 的仓库检查结果；
+- 相同论文、仓库检查和模型/Prompt 版本下的 `reproduction_plan.json`；
+- 已选候选实验的 `environment_plan.json` 和 `Dockerfile`。
+
+缓存默认保存在 `artifacts/cache/`，可用 `PAPER2RUN_CACHE_DIR` 修改。模型、Prompt、Schema 或仓库 commit 变化时会自动失效；需要强制重新生成时使用：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py paper.pdf --plan-reproduction --refresh-cache
+```
+
+需要非交互地选择缓存计划中的其他实验时使用 `--experiment-id`：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py paper.pdf --plan-reproduction --experiment-id E2
+```
+
+`--experiment-id` 需要配合 `--plan-reproduction`、`--build-environment` 或 `--run-experiment` 使用。
 
 ### 非交互模式
 

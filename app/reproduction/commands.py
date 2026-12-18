@@ -48,6 +48,25 @@ def _norm(value: str) -> str:
     return re.sub(r"[\W_]", "", value.casefold())
 
 
+def _value_forms(value: str) -> set[str]:
+    primary = re.split(r"[（(]", value, maxsplit=1)[0]
+    normalized = _norm(primary)
+    forms = {normalized} if normalized else set()
+    for prefix in ("1d", "2d", "3d"):
+        if normalized.startswith(prefix) and len(normalized) > len(prefix):
+            forms.add(normalized[len(prefix):])
+    forms.update(
+        item[:-1]
+        for item in list(forms)
+        if len(item) > 3 and item.endswith("s")
+    )
+    return forms
+
+
+def _matches_value(expected: str, actual: str) -> bool:
+    return bool(_value_forms(expected) & _value_forms(actual))
+
+
 def entry_index(args: list[str]) -> int:
     index = 1
     while index < len(args) and args[index] in {"-u", "-B"}:
@@ -226,15 +245,20 @@ def rank_launches(
             continue
         score = 10 + (30 if kind and task == kind else 0)
         for expected, keys, points in (
-            (dataset, ("dataset", "datasetname"), 25),
-            (model, ("model", "modelname", "arch"), 20),
+            (dataset, ("dataset", "datasetname", "data"), 25),
+            (model, ("model", "modelname", "arch", "architecture"), 20),
         ):
             if not expected:
                 continue
             explicit = [options[k] for k in keys if k in options]
-            if any(_norm(value) != _norm(expected) for value in explicit):
+            if explicit and not any(
+                _matches_value(expected, value) for value in explicit
+            ):
                 break
-            if explicit or any(_norm(expected) == _norm(Path(a).stem) for a in args[1:]):
+            if explicit or any(
+                _matches_value(expected, Path(a).stem)
+                for a in args[1:]
+            ):
                 score += points
         else:
             if config:
@@ -255,10 +279,14 @@ def rank_launches(
             # dataset script instead of train.py. Require matching evidence.
             conventional = re.search(r"(^|[._-])(main|run|execute)($|[._-])", entry, re.I)
             matches_dataset = dataset and any(
-                _norm(options.get(key, "")) == _norm(dataset) for key in ("dataset", "datasetname")
+                _matches_value(dataset, options.get(key, ""))
+                for key in ("dataset", "datasetname", "data")
+                if options.get(key)
             )
             model_name = re.split(r"[（(]", model or "", maxsplit=1)[0]
-            matches_model = model_name and _norm(entry) == _norm(model_name)
+            matches_model = bool(
+                model_name and _matches_value(model_name, entry)
+            )
             if not (kind or conventional or matches_dataset or matches_model):
                 continue
             scores[subdir, tuple(args)] = score

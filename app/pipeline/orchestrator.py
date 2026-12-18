@@ -12,7 +12,7 @@ from app.interfaces import (
     ReportRenderer,
 )
 from app.approval import HumanReviewCancelled
-from app.models import CodeAvailability, PaperReport, RepoCandidate
+from app.models import CodeAvailability, PaperReport, RepoCandidate, RepoInspectionResult
 from app.progress import ProgressCallback
 
 
@@ -39,12 +39,16 @@ class Paper2RunPipeline:
         renderer: ReportRenderer,
         progress: ProgressCallback | None = None,
         repo_selector: RepoSelector | None = None,
+        inspection_loader: (
+            Callable[[str, Path], RepoInspectionResult | None] | None
+        ) = None,
     ) -> None:
         self.discovery = discovery
         self.inspector = inspector
         self.renderer = renderer
         self._progress = progress
         self._repo_selector = repo_selector
+        self._inspection_loader = inspection_loader
 
     def run(
         self,
@@ -124,16 +128,24 @@ class Paper2RunPipeline:
         )
         self._emit("仓库获取", f"仓库已就绪：{repository_path}")
 
-        self._emit("仓库检查", "正在解析依赖、入口与运行命令...")
-        inspection = self.inspector.inspect(
-            repo_url=selected_repo_url,
-            repository_path=repository_path,
+        inspection = (
+            self._inspection_loader(selected_repo_url, repository_path)
+            if self._inspection_loader is not None
+            else None
         )
-        self._emit(
-            "仓库检查",
-            f"检查完成：{len(inspection.dependencies)} 个依赖，"
-            f"{len(inspection.run_commands)} 条运行命令",
-        )
+        if inspection is not None:
+            self._emit("仓库检查", "复用已缓存仓库检查结果")
+        else:
+            self._emit("仓库检查", "正在解析依赖、入口与运行命令...")
+            inspection = self.inspector.inspect(
+                repo_url=selected_repo_url,
+                repository_path=repository_path,
+            )
+            self._emit(
+                "仓库检查",
+                f"检查完成：{len(inspection.dependencies)} 个依赖，"
+                f"{len(inspection.run_commands)} 条运行命令",
+            )
 
         self._emit("实验比较", "正在比较论文与仓库的实验条件...")
         comparison = self.inspector.compare(

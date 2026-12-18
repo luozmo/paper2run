@@ -12,9 +12,10 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from app.approval import HumanReviewCancelled, PlanReviewDecision
+from app.cache import PaperCache, content_fingerprint, repository_commit, task_fingerprint
 from app.config import DSH_MODEL
-from app.dsh_agent import PaperAnalysisAgent
-from app.models import PaperReport, RepoCandidate
+from app.dsh_agent import PaperAnalysisAgent, PaperAnalysisRun
+from app.models import PaperReport, PdfDocument, PdfPage, RepoCandidate
 from app.pipeline import Paper2RunPipeline
 from app.progress import ProgressReporter
 from app.repo_discovery import GitHubRepoDiscovery
@@ -23,7 +24,12 @@ from app.reporting import PaperReportRenderer
 from app.reproduction.agent import EnvironmentRepairAgent
 from app.reproduction.commands import limit_epochs
 from app.reproduction.dataset import DefaultDatasetProvider
-from app.reproduction.models import DatasetPlan, ExperimentSpec, ReproductionPlan
+from app.reproduction.models import (
+    DatasetPlan,
+    EnvironmentPlan,
+    ExperimentSpec,
+    ReproductionPlan,
+)
 from app.reproduction.preflight import preflight_base_image
 from app.reproduction.runner import DockerSandboxRunner
 from app.reproduction.runtime_agent import RuntimeRepairAgent, dependency_failure_hint
@@ -106,6 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Allow bounded syntax and CPU patches in a temporary copy.")
     parser.add_argument("--auto-rebuild", action="store_true",
                         help="Allow automatic dependency fixes and Docker image rebuilds.")
+    parser.add_argument(
+        "--experiment-id",
+        default=None,
+        help="Select a candidate experiment ID from the reproduction plan without regenerating the plan.",
+    )
+    parser.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        help="Ignore cached paper analysis, repository inspection, reproduction plan, and environment plan.",
+    )
     return parser
 
 
@@ -627,6 +643,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--writable-copy requires --run-experiment")
     if (args.device != "cpu" or args.pipeline_script or args.auto_repair or args.auto_rebuild) and not args.run_experiment:
         parser.error("device, pipeline and automatic repairs require --run-experiment")
+    if args.experiment_id and not (args.plan_reproduction or args.build_environment or args.run_experiment):
+        parser.error("--experiment-id requires --plan-reproduction, --build-environment, or --run-experiment")
     build_environment = args.build_environment or args.run_experiment
     reporter = ProgressReporter(stream=sys.stderr)
     interactive = _stdin_is_interactive()
@@ -645,17 +663,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"build_environment={build_environment}, "
             f"run_experiment={args.run_experiment}",
         )
-        reporter.report(
-            "论文",
-            f"读取 PDF 并通过 DSH 抽取论文信息：{args.pdf.name}",
-        )
         agent = PaperAnalysisAgent(model=args.model)
-        analysis = agent.analyze_pdf_with_context(
-            args.pdf,
-            job_id=args.job_id,
-        )
-
-        workspace = analysis.workspace
+        cache = PaperCache()
+        job_id, workspace = agent.create_workspace(args.job_id)
         log_path = workspace / "logs" / "cli.log"
         reporter.bind_log(log_path)
         if not interactive:
@@ -663,6 +673,79 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "人工确认",
                 "非交互模式：自动使用推荐仓库和复现计划",
             )
+
+        pdf_sha256 = cache.file_sha256(args.pdf)
+        extraction_fingerprint = task_fingerprint(
+            agent.prompt_loader,
+            "extract_paper",
+            PaperReport,
+            model=agent.model,
+            max_tokens=agent.max_tokens,
+            provider=agent.provider,
+        )
+        cached_paper = (
+            None
+            if args.refresh_cache
+            else cache.load_paper(
+                pdf_sha256,
+                extraction_fingerprint=extraction_fingerprint,
+            )
+        )
+        if cached_paper is not None:
+            pdf_document = cached_paper.pdf_document.model_copy(
+                update={"path": str(args.pdf.resolve())}
+            )
+            (workspace / "paper_text.json").write_text(
+                pdf_document.model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+            analysis = PaperAnalysisRun(
+                report=cached_paper.report,
+                paper_text=cached_paper.paper_text,
+                workspace=workspace,
+                pdf_document=pdf_document,
+            )
+            reporter.report(
+                "论文",
+                f"复用论文分析缓存：《{analysis.report.paper.title}》",
+            )
+        else:
+            reporter.report(
+                "论文",
+                f"读取 PDF 并通过 DSH 抽取论文信息：{args.pdf.name}",
+            )
+            analysis = agent.analyze_pdf_with_context(
+                args.pdf,
+                job_id=job_id,
+            )
+            pdf_document = analysis.pdf_document
+            if pdf_document is None:
+                paper_text_path = workspace / "paper_text.json"
+                if paper_text_path.is_file():
+                    try:
+                        pdf_document = PdfDocument.model_validate_json(
+                            paper_text_path.read_text(encoding="utf-8")
+                        )
+                    except ValueError:
+                        pdf_document = None
+                if pdf_document is None:
+                    pdf_document = PdfDocument(
+                        path=str(args.pdf.resolve()),
+                        page_count=1,
+                        pages=[
+                            PdfPage(
+                                page_number=1,
+                                text=analysis.paper_text,
+                            )
+                        ],
+                    )
+            if pdf_document is not None:
+                cache.save_paper(
+                    pdf_sha256,
+                    extraction_fingerprint=extraction_fingerprint,
+                    pdf_document=pdf_document,
+                    report=analysis.report,
+                )
 
         report = analysis.report
         reporter.report("论文", f"抽取完成：《{report.paper.title}》")
@@ -692,6 +775,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_selector=(
                 _make_repo_selector(reporter) if interactive else None
             ),
+            inspection_loader=(
+                None
+                if args.refresh_cache
+                else lambda repo_url, repository_path: (
+                    cache.load_repo_inspection(
+                        repo_url=repo_url,
+                        repository_path=repository_path,
+                    )
+                )
+            ),
         )
 
         context = pipeline.run_with_context(
@@ -707,6 +800,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             report.model_dump_json(indent=2),
             encoding="utf-8",
         )
+        repo_commit = (
+            repository_commit(context.repository_path)
+            if context.repository_path is not None
+            else None
+        )
+        if (
+            context.repository_path is not None
+            and report.selected_repo_url
+            and report.repo_inspection is not None
+        ):
+            cache.save_repo_inspection(
+                repo_url=report.selected_repo_url,
+                repository_path=context.repository_path,
+                inspection=report.repo_inspection,
+            )
 
         planning_paths: list[Path] = []
         if args.plan_reproduction or build_environment:
@@ -722,27 +830,91 @@ def main(argv: Sequence[str] | None = None) -> int:
             plan_reviewer = (
                 _make_plan_reviewer(reporter) if interactive else None
             )
+            plan_fingerprint = task_fingerprint(
+                agent.prompt_loader,
+                "plan_reproduction",
+                ReproductionPlan,
+                model=agent.model,
+                max_tokens=agent.max_tokens,
+                provider=agent.provider,
+            )
+            cached_plan = None
+            if (
+                not args.refresh_cache
+                and repo_commit
+                and report.selected_repo_url
+            ):
+                cached_plan = cache.load_plan(
+                    pdf_sha256,
+                    plan_fingerprint=plan_fingerprint,
+                    extraction_fingerprint=extraction_fingerprint,
+                    repository_url=report.selected_repo_url,
+                    repository_commit=repo_commit,
+                    repository_inspection=report.repo_inspection,
+                )
             previous_plan: ReproductionPlan | None = None
             human_feedback: str | None = None
             reproduction_plan: ReproductionPlan | None = None
             for attempt in range(1, 5):
-                reporter.report(
-                    "复现计划",
-                    f"正在调用 DSH 生成复现计划（第 {attempt} 次）...",
-                )
-                reproduction_plan = agent.plan_reproduction(
-                    paper_report=report,
-                    paper_text=analysis.paper_text,
-                    repository_path=context.repository_path,
-                    repository_inspection=report.repo_inspection,
-                    output_dir=workspace / "planning",
-                    human_feedback=human_feedback,
-                    previous_plan=previous_plan,
-                )
-                reporter.report(
-                    "复现计划",
-                    "已生成 planning/reproduction_plan.json",
-                )
+                if attempt == 1 and cached_plan is not None:
+                    reproduction_plan = cached_plan
+                    planning_dir = workspace / "planning"
+                    planning_dir.mkdir(parents=True, exist_ok=True)
+                    (planning_dir / "reproduction_plan.json").write_text(
+                        reproduction_plan.model_dump_json(indent=2),
+                        encoding="utf-8",
+                    )
+                    reporter.report(
+                        "复现计划",
+                        "复用缓存的 planning/reproduction_plan.json",
+                    )
+                else:
+                    reporter.report(
+                        "复现计划",
+                        f"正在调用 DSH 生成复现计划（第 {attempt} 次）...",
+                    )
+                    reproduction_plan = agent.plan_reproduction(
+                        paper_report=report,
+                        paper_text=analysis.paper_text,
+                        repository_path=context.repository_path,
+                        repository_inspection=report.repo_inspection,
+                        output_dir=workspace / "planning",
+                        human_feedback=human_feedback,
+                        previous_plan=previous_plan,
+                    )
+                    reporter.report(
+                        "复现计划",
+                        "已生成 planning/reproduction_plan.json",
+                    )
+                    if repo_commit and report.selected_repo_url:
+                        cache.save_plan(
+                            pdf_sha256,
+                            plan_fingerprint=plan_fingerprint,
+                            extraction_fingerprint=extraction_fingerprint,
+                            repository_url=report.selected_repo_url,
+                            repository_commit=repo_commit,
+                            repository_inspection=report.repo_inspection,
+                            plan=reproduction_plan,
+                        )
+
+                if args.experiment_id:
+                    reproduction_plan = _select_reproduction_candidate(
+                        reproduction_plan,
+                        args.experiment_id,
+                    )
+                    planning_dir = workspace / "planning"
+                    planning_dir.mkdir(parents=True, exist_ok=True)
+                    (planning_dir / "reproduction_plan.json").write_text(
+                        reproduction_plan.model_dump_json(indent=2),
+                        encoding="utf-8",
+                    )
+                    reporter.record(
+                        "人工确认",
+                        "已通过 --experiment-id 选择："
+                        f"{reproduction_plan.experiment_name}"
+                        f"（{reproduction_plan.selected_experiment_id}）",
+                    )
+                    break
 
                 if plan_reviewer is None:
                     reporter.record("人工确认", "非交互模式：自动接受复现计划")
@@ -789,28 +961,80 @@ def main(argv: Sequence[str] | None = None) -> int:
             if reproduction_plan is None:
                 raise RuntimeError("未能生成复现计划")
 
-            reporter.report(
-                "环境计划",
-                "正在调用 DSH 生成环境方案和 Dockerfile...",
+            environment_dir = workspace / "environment"
+            environment_prompt_fingerprint = task_fingerprint(
+                agent.prompt_loader,
+                "plan_environment",
+                EnvironmentPlan,
+                model=agent.model,
+                max_tokens=agent.max_tokens,
+                provider=agent.provider,
+                extra={"device": args.device},
             )
-            environment_plan = agent.plan_environment(
-                reproduction_plan=reproduction_plan,
-                repository_path=context.repository_path,
-                repository_inspection=report.repo_inspection,
-                output_dir=workspace / "environment",
-                **({"device": args.device} if args.device != "cpu" else {}),
+            environment_cache_key = content_fingerprint(
+                {
+                    "environment_fingerprint": environment_prompt_fingerprint,
+                    "reproduction_plan": reproduction_plan.model_dump(
+                        mode="json",
+                        exclude={"experiment_candidates"},
+                    ),
+                    "repository_url": report.selected_repo_url or "",
+                    "repository_commit": repo_commit or "",
+                    "repository_inspection": report.repo_inspection.model_dump(
+                        mode="json"
+                    ),
+                }
             )
-            reporter.report(
-                "环境计划",
-                "已生成 environment_plan.json 和 Dockerfile",
+            cached_environment = (
+                None
+                if args.refresh_cache
+                else cache.load_environment(environment_cache_key)
             )
+            if cached_environment is not None:
+                environment_plan, dockerfile_text = cached_environment
+                environment_dir.mkdir(parents=True, exist_ok=True)
+                (environment_dir / "environment_plan.json").write_text(
+                    environment_plan.model_dump_json(indent=2),
+                    encoding="utf-8",
+                )
+                (environment_dir / "Dockerfile").write_text(
+                    dockerfile_text,
+                    encoding="utf-8",
+                )
+                reporter.report(
+                    "环境计划",
+                    "复用缓存的环境方案和 Dockerfile",
+                )
+            else:
+                reporter.report(
+                    "环境计划",
+                    "正在调用 DSH 生成环境方案和 Dockerfile...",
+                )
+                environment_plan = agent.plan_environment(
+                    reproduction_plan=reproduction_plan,
+                    repository_path=context.repository_path,
+                    repository_inspection=report.repo_inspection,
+                    output_dir=environment_dir,
+                    device=args.device,
+                )
+                dockerfile_text = (environment_dir / "Dockerfile").read_text(
+                    encoding="utf-8"
+                )
+                cache.save_environment(
+                    environment_cache_key,
+                    plan=environment_plan,
+                    dockerfile=dockerfile_text,
+                )
+                reporter.report(
+                    "环境计划",
+                    "已生成 environment_plan.json 和 Dockerfile",
+                )
             planning_paths = [
                 workspace / "planning" / "reproduction_plan.json",
                 workspace / "environment" / "environment_plan.json",
                 workspace / "environment" / "Dockerfile",
             ]
             if build_environment:
-                environment_dir = workspace / "environment"
                 reporter.report(
                     "环境预检",
                     f"检查基础镜像：{environment_plan.base_image}",
