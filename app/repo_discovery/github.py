@@ -127,6 +127,20 @@ class GitHubClient:
         payload = self._get_json(f"/repos/{owner}/{name}")
         return GitHubRepository.from_api(payload)
 
+    def readme_intro(self, owner: str, name: str) -> str:
+        """Read only the introduction for ambiguous candidates. Never follow links."""
+        try:
+            with self._client.stream(
+                "GET", f"/repos/{owner}/{name}/readme",
+                headers={"Accept": "application/vnd.github.raw+json"},
+                timeout=3.0, follow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                data = next(response.iter_bytes(chunk_size=8192), b"")
+        except httpx.HTTPError as exc:
+            raise GitHubApiError("README unavailable") from exc
+        return data.decode("utf-8", errors="replace")
+
     def _get_json(
         self,
         path: str,

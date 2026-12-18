@@ -26,7 +26,7 @@ DEFAULT_MAX_ENTRY_POINTS = 20
 DEFAULT_MAX_RUN_COMMANDS = 20
 
 ENTRY_STEM_PATTERN = re.compile(
-    r"(^|_)(train|main|run|eval|evaluate|evaluation|inference|infer|"
+    r"(^|_)(train|main|run|execute|eval|evaluate|evaluation|inference|infer|"
     r"predict|finetune|fine_tune|demo|app|serve|server|launch|generate|"
     r"sample|synthesize|convert)(_|$)",
     re.IGNORECASE,
@@ -35,7 +35,21 @@ ENTRY_STEM_PATTERN = re.compile(
 RUN_COMMAND_PATTERN = re.compile(
     r"^(?:[$>%]\s*)?(?:PS\s+[^>]*>\s*)?"
     r"(python[0-9.]*|pip[0-9.]*|pip3|torchrun|accelerate|deepspeed|"
-    r"bash|sh|conda|make|docker|uv|poetry)\b",
+    r"bash|sh|\./[\w./-]+\.sh|conda|make|docker|uv|poetry)\b",
+    re.IGNORECASE,
+)
+
+_CHANGE_DIR = re.compile(r"cd\s+([\w./-]+)(?:\s*&&\s*((?:python[0-9.]*|bash|sh)\s+.+|\./[\w./-]+\.sh))?$")
+_LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_INLINE_COMMAND = re.compile(
+    r"(?:(?:run(?: with)?|usage|command|运行(?:命令)?|执行(?:命令)?)\s*[:：]?\s*)?"
+    r"(?P<ticks>`{1,3})(?P<body>[^`]+)(?P=ticks)[.。]?",
+    re.IGNORECASE,
+)
+_TRAIN_SCRIPT = re.compile(
+    r"`((?:[\w-]+/)*(?:execute|train|run|main)\.py)`[^.`;]{0,100}?"
+    r"\b(?:can|may|should) be used to (?:execute|run|train)\b[^.`;]{0,48}"
+    r"\b(?:training|experiment|model)\b",
     re.IGNORECASE,
 )
 
@@ -72,10 +86,24 @@ def find_readme(root: Path) -> Path | None:
 
 def _strip_prompt(line: str) -> str:
     stripped = line.strip()
-    for prefix in ("$ ", "> ", "% "):
-        if stripped.startswith(prefix):
-            return stripped[len(prefix) :].strip()
+    while stripped.startswith(("$ ", "> ", "% ")):
+        stripped = stripped[2:].strip()
     return re.sub(r"^PS\s+[^>]*>\s*", "", stripped).strip()
+
+
+def _command_line(line: str) -> str:
+    """Only unwrap a complete code span, never a substring of a shell line."""
+    text = _strip_prompt(line)
+    text = _strip_prompt(_LIST_ITEM.sub("", text, count=1))
+    inline = _INLINE_COMMAND.fullmatch(text)
+    if inline:
+        return _strip_prompt(inline["body"])
+    # Only an explicitly designated training script, never arbitrary prose.
+    if text.count("`") == 2 and not re.search(r"\b(?:not|never|avoid)\b|[;&|<>$]", text, re.I):
+        script = _TRAIN_SCRIPT.search(text)
+        if script:
+            return "python " + script[1]
+    return text
 
 
 def extract_run_commands(
@@ -91,14 +119,35 @@ def extract_run_commands(
     commands: list[tuple[int, str]] = []
     seen: set[str] = set()
 
-    for number, raw in enumerate(text.splitlines(), 1):
-        command = _strip_prompt(raw)
-        if not command or command.startswith("#"):
+    pending_dir = None
+    lines = iter(enumerate(text.splitlines(), 1))
+    for number, raw in lines:
+        command = _command_line(raw)
+        subdir, pending_dir = pending_dir, None
+        # Keep a dangling backslash as non-executable evidence so inspection
+        # will not infer a bare default invocation from the script instead.
+        while command.endswith("\\") and (
+            RUN_COMMAND_PATTERN.match(command) or _CHANGE_DIR.fullmatch(command)
+        ):
+            _, continuation = next(lines, (0, ""))
+            tail = continuation.strip()
+            if not tail or tail.startswith(("#", "```", "~~~")):
+                break
+            command = command[:-1].rstrip() + " " + tail
+        change = _CHANGE_DIR.fullmatch(command)
+        if change:
+            subdir, command = change.groups()
+            if not command:
+                pending_dir = subdir
+                continue
+        if not command or command.startswith("#") or re.match(r"(?i)^python\s+\d+\.\d+", command):
             continue
         if RUN_COMMAND_PATTERN.match(command) is None:
             continue
         if UNSAFE_COMMAND_PATTERN.search(command):
             continue
+        if subdir and command.startswith(("python", "bash ", "sh ", "./")):
+            command = f"cd {subdir} && {command}"
         if command in seen:
             continue
 
@@ -178,6 +227,7 @@ def find_entry_points(
     *,
     documented_commands: list[tuple[int, str]] | None = None,
     readme_path: Path | None = None,
+    readme_lines: list[str] | None = None,
     max_entry_points: int = DEFAULT_MAX_ENTRY_POINTS,
 ) -> list[RepositoryEntryPoint]:
     """Match Python scripts with the commands documented in the README."""
@@ -197,17 +247,22 @@ def find_entry_points(
         confidence = 0.3
 
         for number, documented_command in documented:
-            if script.name in documented_command:
+            if re.search(r"(?<![\w.-])" + re.escape(script.name) + r"(?![\w.-])", documented_command):
                 command = documented_command
                 confidence = 0.9
                 if readme_path is not None:
+                    # A normalized launch can be inferred from prose or several lines.
+                    # Quote only what was actually present at the cited line.
+                    quote = None
+                    if readme_lines and 1 <= number <= len(readme_lines):
+                        quote = readme_lines[number - 1].strip()[:500]
                     evidence.append(
                         Evidence(
                             kind=EvidenceKind.REPO_FILE,
                             locator=line_locator(
                                 root, readme_path, number
                             ),
-                            quote=documented_command,
+                            quote=quote,
                             confidence=0.9,
                         )
                     )

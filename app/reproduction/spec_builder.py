@@ -7,6 +7,9 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from app.models import RepoInspectionResult
+from app.reproduction.commands import rank_launches
+from app.reproduction.pipelines import parse_pipeline
+from app.reproduction.outputs import with_output_defaults
 from app.reproduction.models import (
     DatasetPlan,
     DatasetRequest,
@@ -22,6 +25,9 @@ _UNSAFE_FILENAME = re.compile(r"[^\w.-]+", re.UNICODE)
 class DefaultExperimentSpecBuilder:
     """Build a controlled ExperimentSpec from planning artifacts."""
 
+    def __init__(self, script: str | None = None):
+        self.script = script
+
     def build(
         self,
         *,
@@ -31,24 +37,64 @@ class DefaultExperimentSpecBuilder:
         image_tag: str,
         repository_path: Path,
     ) -> ExperimentSpec:
-        """Convert one selected reproduction plan into an executable spec.
-
-        Experiment command selection is intentionally left unset here and
-        remains a separate planning concern; guessing a command could run an
-        unrelated script from the repository.
-        """
+        """Only automatically select an unambiguous, documented command."""
+        warnings = []
+        scripts = {}
+        commands = []
+        inputs = [f"bash {self.script}"] if self.script else repository_inspection.run_commands
+        for command in inputs:
+            try:
+                parsed = parse_pipeline(command, repository_path, reproduction_plan)
+            except (OSError, ValueError, RuntimeError) as exc:
+                reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+                warnings.append(f"跳过启动脚本或命令链，{reason}")
+                continue
+            if parsed is None:
+                commands.append(command)
+                continue
+            normalized, key, pipeline = parsed
+            group = scripts.setdefault(key, [])
+            if not any(p.before == pipeline.before and p.after == pipeline.after for p in group):
+                group.append(pipeline)
+            commands.append(normalized)
+        launches = rank_launches(
+            reproduction_plan, commands, repository_path,
+            repository_inspection.entry_points,
+        )
+        candidates, subdirs, pipelines = [], [], []
+        for directory, args in launches:
+            for pipeline in scripts.get((directory, tuple(args)), [None]):
+                # Chained steps must see the same relative filenames.
+                chained = pipeline and (pipeline.before or pipeline.after)
+                candidates.append(args if chained else with_output_defaults(
+                    args, directory, repository_path, repository_inspection,
+                ))
+                subdirs.append(directory)
+                pipelines.append(pipeline)
+        if not candidates:
+            warnings.append("没有与计划匹配且入口存在的 Python 实验命令")
+        elif len(candidates) > 1:
+            warnings.append("存在多个同分实验命令，需要人工确认")
         return ExperimentSpec(
             experiment_name=reproduction_plan.experiment_name,
             image_tag=image_tag,
             workdir=environment_plan.workdir,
             dataset_request=_build_dataset_request(reproduction_plan),
             smoke_commands=list(environment_plan.smoke_commands),
-            experiment_command=None,
+            command_candidates=candidates,
+            candidate_subdirs=subdirs,
+            candidate_pipelines=pipelines,
+            pipeline=pipelines[0] if len(candidates) == 1 else None,
+            experiment_subdir=subdirs[0] if len(candidates) == 1 else ".",
+            experiment_command=candidates[0] if len(candidates) == 1 else None,
+            warnings=warnings,
+            timeout_seconds=1800,
             metric_targets=[reproduction_plan.metric],
             mounts=[
                 MountSpec(
                     host_path=str(repository_path.resolve()),
                     container_path=environment_plan.workdir,
+                    read_only=True,
                 )
             ],
             environment=dict(environment_plan.environment_variables),

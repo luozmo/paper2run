@@ -6,28 +6,43 @@ import shlex
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from app.interfaces import (
-    DatasetProvider,
-    ExperimentSpecBuilder,
-    MetricExtractor,
-    ReproductionEvaluator,
-    ReproductionReportRenderer,
-    SandboxRunner,
-)
+if TYPE_CHECKING:
+    from app.interfaces import (
+        DatasetProvider, ExperimentSpecBuilder, MetricExtractor, ReproductionEvaluator,
+        ReproductionReportRenderer, SandboxRunner,
+    )
 from app.models import RepoInspectionResult
+from app.reproduction.commands import replace_option
 from app.reproduction.models import (
     DatasetResult,
     EnvironmentPlan,
     ExperimentSpec,
     MetricObservation,
+    MountSpec,
     ReproductionPlan,
     ReproductionResult,
     ReproductionVerdict,
     RunRequest,
     RunResult,
+    SmokeCheck,
     StageResult,
 )
+from app.reproduction.outputs import route_outputs
+
+_GPU_PROBE = [
+    "python", "-I", "-c",
+    "import ctypes, importlib.util\n"
+    "driver = ctypes.CDLL('libcuda.so.1')\n"
+    "count = ctypes.c_int()\n"
+    "if driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(count)) or count.value < 1:\n"
+    "    raise RuntimeError('GPU unavailable')\n"
+    "if importlib.util.find_spec('torch'):\n"
+    "    import torch\n"
+    "    torch.ones(1, device='cuda').cpu()\n"
+    "print('GPU ready')",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +165,20 @@ class ReproductionWorkflow:
                 )
 
         # 2. Smoke tests
+        probe = None
+        smoke_started = time.monotonic()
+        if self.modules.runner and dataset_ready and spec.device != "cpu":
+            mode = spec.device
+            spec = spec.model_copy(deep=True)
+            spec.device = "cuda"
+            probe = _execute(self.modules.runner, spec, _GPU_PROBE, dataset_result,
+                             smoke=True, previous=[], probing=True)
+            if probe.status != "success":
+                if mode == "auto" and probe.status not in {"cancelled", "timeout"}:
+                    spec.device = "cpu"
+                    spec.warnings.append("GPU 检查失败，自动回退到 CPU")
+                else:
+                    smoke_ok = False
         if self.modules.runner is None:
             smoke_ok = False
             stages.append(
@@ -170,6 +199,9 @@ class ReproductionWorkflow:
                     time.monotonic(),
                 )
             )
+        elif not smoke_ok:
+            stages.append(_stage("smoke_test", "failed",
+                                 f"GPU 检查失败，停止实验。{probe.error_summary}", smoke_started))
         elif not spec.smoke_commands:
             stages.append(
                 _stage(
@@ -180,7 +212,6 @@ class ReproductionWorkflow:
                 )
             )
         else:
-            smoke_started = time.monotonic()
             for command in spec.smoke_commands:
                 try:
                     argv = _split_command(command)
@@ -195,8 +226,9 @@ class ReproductionWorkflow:
                         )
                     )
                     break
-                run = self.modules.runner.run(
-                    request=_run_request(spec, argv)
+                run = _execute(
+                    self.modules.runner, spec, argv, dataset_result,
+                    smoke=True, previous=smoke_runs, probe=probe,
                 )
                 smoke_runs.append(run)
                 if run.status != "success":
@@ -253,14 +285,15 @@ class ReproductionWorkflow:
                 _stage(
                     "experiment",
                     "skipped",
-                    "尚未提供可执行实验命令",
+                    "；".join(spec.warnings) or "尚未提供可执行实验命令",
                     time.monotonic(),
                 )
             )
         else:
             experiment_started = time.monotonic()
-            experiment_run = self.modules.runner.run(
-                request=_run_request(spec, spec.experiment_command)
+            experiment_run = _execute(
+                self.modules.runner, spec, spec.experiment_command, dataset_result,
+                previous=smoke_runs, probe=probe,
             )
             if experiment_run.status == "success":
                 experiment_ok = True
@@ -375,10 +408,12 @@ class ReproductionWorkflow:
         preliminary_status = _overall_status(stages, verdict)
         preliminary = ReproductionResult(
             experiment_name=spec.experiment_name,
+            warnings=spec.warnings,
             status=preliminary_status,
             stages=list(stages),
             dataset=dataset_result,
             smoke_runs=smoke_runs,
+            device_probe=probe,
             experiment_run=experiment_run,
             observations=observations,
             verdict=verdict,
@@ -453,15 +488,76 @@ def _split_command(command: str) -> list[str]:
     return parts
 
 
-def _run_request(spec: ExperimentSpec, command: list[str]) -> RunRequest:
-    return RunRequest(
-        image_tag=spec.image_tag,
-        command=command,
-        workdir=spec.workdir,
-        mounts=spec.mounts,
-        environment=spec.environment,
-        timeout_seconds=spec.timeout_seconds,
-    )
+def _execute(
+    runner: SandboxRunner, spec: ExperimentSpec, command: list[str],
+    dataset: DatasetResult | None, *, previous: list[RunResult], smoke: bool = False,
+    probing: bool = False, probe: RunResult | None = None,
+) -> RunResult:
+    mounts = list(spec.mounts)
+    env = dict(spec.environment)
+    pipeline = None if smoke else spec.pipeline
+    if pipeline and (pipeline.before or pipeline.after):
+        pipeline = pipeline.model_copy(deep=True)
+    else:
+        pipeline = None
+    if dataset and dataset.local_path:
+        local = Path(dataset.local_path)
+        directory = local.is_dir()
+        dest = "/datasets" if directory else f"/datasets/{local.name}"
+        mounts.append(MountSpec(host_path=str(local), container_path=dest, read_only=True))
+        env["PAPER2RUN_DATASET"] = dest
+        # Preserve intermediate paths consumed by subsequent steps.
+        first = pipeline.before[0] if pipeline and pipeline.before else command
+        first = replace_option(
+            first, {"--data-path", "--data_path", "--dataset-path", "--dataset_path"}, dest,
+        ) or first
+        first = replace_option(
+            first, {"--data-dir", "--data_dir", "--root_path", "--root-path"}, "/datasets",
+        ) or first
+        if pipeline and pipeline.before:
+            pipeline.before[0] = first
+        else:
+            command = first
+    if probe and probe.status == "success":
+        previous = [probe, *previous]
+    if not smoke:
+        def adapt_device(args: list[str]) -> list[str]:
+            for i, arg in enumerate(args):
+                flag, sep, value = arg.partition("=")
+                if flag == "--device":
+                    if not sep and i + 1 < len(args):
+                        value = args[i + 1]
+                    if value in {"cpu", "cuda", "cuda:0"}:
+                        return replace_option(args, {"--device"}, spec.device) or args
+            return args
+
+        command = adapt_device(command)
+        if pipeline:
+            pipeline.before = [adapt_device(c) for c in pipeline.before]
+            pipeline.after = [adapt_device(c) for c in pipeline.after]
+    if smoke:
+        command = replace_option(command, {"--output-dir", "--output_dir"}, "/outputs") or command
+    elif not pipeline:
+        command = route_outputs(command)
+    try:
+        result = runner.run(request=RunRequest(
+            image_tag=spec.image_tag, command=command, workdir=spec.workdir,
+            previous_checks=[
+                SmokeCheck(command=run.command, writable_copy=run.writable_copy)
+                for run in previous
+            ],
+            subdir="." if smoke else spec.experiment_subdir,
+            writable_copy=not smoke and (spec.writable_copy or pipeline is not None),
+            pipeline=pipeline, device=spec.device, probing=probing,
+            mounts=mounts, environment=env,
+            timeout_seconds=min(60, spec.timeout_seconds) if smoke else spec.timeout_seconds,
+        ))
+        if not result.command:
+            result.command = list(command)
+        result.device = spec.device
+        return result
+    except Exception as exc:
+        return RunResult(status="failed", command=command, error_summary=str(exc))
 
 
 def _overall_status(

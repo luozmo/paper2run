@@ -170,6 +170,7 @@ class PaperAnalysisAgent:
             dsh_bin=str(self.dsh_bin),
             profile=self.profile,
             env=env,
+            initialize_timeout_seconds=90,
         ) as harness:
             result = harness.run(prompt, session_id=session_id)
 
@@ -286,6 +287,7 @@ class PaperAnalysisAgent:
         repository_inspection: RepoInspectionResult,
         output_dir: Path,
         session_id: str | None = None,
+        device: str = "cpu",
     ) -> EnvironmentPlan:
         """Ask the DSH agent to write a Dockerfile and environment plan."""
         output_dir = Path(output_dir).resolve()
@@ -316,6 +318,13 @@ class PaperAnalysisAgent:
             expected_build_context=expected_build_context,
             output_schema=EnvironmentPlan.model_json_schema(),
         )
+        if device in {"cuda", "auto"}:
+            prompt += (
+                "\n本次需支持单卡 NVIDIA GPU。选择与仓库兼容的 CUDA 依赖，"
+                "不要安装宿主机驱动或设置设备可见性。构建阶段无 GPU。"
+                + ("保留 CPU 回退能力，预检不要强制 CUDA。" if device == "auto"
+                   else "在运行时预检中验证框架可使用 CUDA。")
+            )
         (output_dir / "prompt.md").write_text(
             prompt,
             encoding="utf-8",

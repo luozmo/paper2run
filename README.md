@@ -386,7 +386,7 @@ refs:
 
 命令会依次完成论文抽取、仓库发现与获取、仓库检查、参数比较和报告生成；启用后会继续生成复现计划与环境方案，并运行受控的环境构建 Agent。环境构建会读取 `environment_plan.json` 中的 `build_context`；生成环境计划时会自动将其校正为相对于环境目录、指向仓库根目录的路径，并通过 `--file` 指定环境目录中的 `Dockerfile`。
 
-候选仓库排序会综合考虑论文标题相似度、官方实现声明、作者匹配和显式 URL 证据；论文脚注中的低相关数据或工具仓库不会仅凭显式 URL 压过匹配度更高的代码仓库。
+仓库确认按排序分从高到低展示候选。排序分用于比较候选，可超过 1 或低于 0。判定置信度反映程序对仓库身份分类的把握。系统会结合论文中的代码声明与编号脚注、方法缩写、标题、作者和仓库说明，降低数据集、通用工具库和论文合集的优先级。DSH 的建议只有在论文链接中得到印证才参与加分。首选仓库身份无法确认时，最多再检查两个候选的 README 开头，读取失败时保留已有证据。
 
 默认会在标准错误实时回显关键阶段，完成后在标准输出打印简洁摘要，不再输出完整 JSON。完整运行记录保存在 `workspace/logs/cli.log`。需要机器可读结果时添加 `--json`：
 
@@ -443,7 +443,49 @@ Paper2Run 会根据标准输入是否为交互终端自动判断是否进入非�
 - 规格层：`DefaultExperimentSpecBuilder`（`app/reproduction/spec_builder.py`）把 `dataset_plan` 转为安全的 `DatasetRequest`，并组装 `ExperimentSpec`。
 - 数据层：`DefaultDatasetProvider`（`app/reproduction/dataset.py`）完成本地文件/目录检查或 HTTP 下载、SHA256 校验、大小限制和 CSV/TSV 行列数统计。
 
-其余尚未接入具体实现的阶段会标记为 `not_configured` 并写入 `workspace/reproduction/result.json`。模块装配入口是 `scripts/run_paper.py` 中的 `_build_reproduction_modules()`。`DefaultExperimentSpecBuilder` 目前已经能生成数据集请求、仓库挂载和基础执行规格；`experiment_command` 的自动筛选仍待实现。
+### 实验执行和运行诊断
+
+`--run-experiment` 会在镜像构建完成后运行仓库代码。请先核对仓库和复现计划。默认使用原命令的训练轮数。只想验证单轮训练时，使用以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py paper.pdf --run-experiment --minimal
+```
+
+以下选项都需要 `--run-experiment`。一次任务仍只执行已确认的一个候选实验。
+
+| 选项 | 行为 |
+|---|---|
+| `--device cpu` | 默认关闭 GPU 访问。 |
+| `--device auto` | 请求支持 CUDA 的镜像。预检通过时使用 NVIDIA GPU 0，设备或框架探测失败时回退到 CPU。取消或超时会停止任务。 |
+| `--device cuda` | 必须通过 GPU 探测，否则停止实验。 |
+| `--pipeline-script scripts/train.sh` | 只从指定的仓库相对路径解析命令。默认从 README 的启动命令筛选。 |
+| `--auto-repair` | 预先允许在临时副本重试只读错误、修复支持的语法问题及适配 CPU。 |
+| `--auto-rebuild` | 预先允许依赖故障触发环境 Agent 修改 Dockerfile 并重建，可能产生模型调用及镜像下载费用。 |
+
+例如，在交互终端选择实验，并允许临时副本修补和自动选择计算设备。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_paper.py paper.pdf --run-experiment --device auto --auto-repair
+```
+
+- 支持 `bash train.sh`、`sh train.sh`、`./train.sh` 和用 `&&` 连接的 Python 命令。静态解析最多 64 KiB 的脚本，支持开头的相对目录切换、简单字面量变量、续行及部分 `set` 选项。拒绝动态替换、未定义变量、循环、管道、重定向和非 Python 启动命令。拒绝时整条脚本不运行，容器内不会启动 Shell。
+- 多阶段实验在同一个临时副本中按顺序执行，支持同一 Python 解释器、同一工作目录下最多四个预处理步骤、一次训练和最多四个评估或推理步骤。首步接收已准备的数据，后续相对路径保持不变。`--minimal` 只调整主训练命令。任一步失败即停止，重试会从首步开始。查看 `experiment_run.pipeline`、`command`、`failed_step` 和 `stdout.log` 定位步骤及退出码。临时副本需要 Python 3.6 或更新版本，仓库和中间文件需放得进临时目录。
+- GPU 模式使用任务镜像检查 CUDA 驱动和可见设备，镜像包含 PyTorch 时还会尝试创建 CUDA 张量。结果见 `device_probe`、`warnings` 和每次运行的 `device`。对已有的单个 `--device cpu/cuda/cuda:0` 按选定设备调整，不会强制任意框架使用 GPU。训练中途失败不会自动切换设备。暂不支持多卡或分布式启动。
+- 筛选有本地入口的 Python 脚本和模块，按任务、数据集、模型和配置匹配。可读取 Markdown 列表和整行被一至三个反引号包裹的命令。支持 README 中相邻两行的 `cd src` 和 `python main.py`，也支持 `cd src && python main.py`。程序单独验证子目录和参数，不执行 Shell。
+- 根目录缺少裸脚本名时，从已检查的入口中匹配同名文件。仅移除明确注明可选的参数占位符。对模型同名脚本或使用明确数据集参数的脚本，需核对所选计划。计划中给出的完整命令只能为已验证的候选加分，无法直接引入新命令。多个入口并列时，交互终端列出目录及 Agent 建议，非交互模式跳过有歧义的命令。
+- Smoke Test 在仓库挂载根目录执行。实验命令在选定的 `subdir` 运行。对 `--config`、`--cfg`、`--config-file` 指向的 YAML、JSON、TOML 文件，筛选时按实验目录检查路径和文件是否存在，不改写配置内容。
+- 支持用反斜杠续行的 Python 命令，以及 `python -u`、`python -B`。同一脚本兼具训练和评估功能时，结合 `--mode`、`--task`、`--stage`、`--is_training` 和评估开关判断任务。参数冲突或命令未写完时不自动执行。
+- `--minimal` 将命令中唯一且为正整数的轮数调为 1。支持 `--epochs`、`--num-epochs`、`--train-epochs`、`--max-epochs`、`--num-train-epochs` 及其下划线写法。轮数只在配置文件中给出、参数重复或无法确认时跳过实验。单轮训练用于验证执行流程。
+- 每条 Smoke Test 和每次实验分别使用无网络、非特权的 Linux 容器。默认限制为 4 CPU、4096 MiB 内存、256 个进程，单条预检最多 60 秒，实验每次最多 1800 秒。显存不受容器内存上限约束。超时或取消时清理容器。镜像构建和宿主机下载数据是独立阶段。
+- 仓库以只读方式挂在计划指定的工作目录（推荐 `/workspace`）。数据集目录只读挂在 `/datasets`，单文件挂在 `/datasets/<文件名>`。容器通过 `PAPER2RUN_DATASET` 获取路径。已有的常见数据路径、输出目录参数会映射到容器内，实际命令见 `command`。每次独立的 `/outputs` 会保留到宿主机，临时文件可以写入 `/tmp`。
+- 数据准备或预检失败时不运行实验。程序从日志识别故障类别，在允许的动作中自动选择或请 DSH 选择。每个任务最多修复三次。调整批量、改参数名需确认。临时副本、CPU 修补或重建在未预先授权时需要确认，非交互模式不等待输入。
+- 运行期间重建镜像后，会按顺序重跑已通过的 GPU 探测和 Smoke Test。启用自动重建时还会校验 `pip check`，已包含该检查时不重复添加。复查失败或同一依赖问题重复出现时停止，复查记录见 `rechecks`。环境 Agent 只可写入当前环境的 Dockerfile，原始版本和构建日志尾部保存在 `environment/runtime-*/`。
+- 每次容器运行的 `stdout.log` 和 `stderr.log` 默认各保留最多 8 MiB，超出时保留开头和末尾并标记截断。此限制只适用于日志，实验写入 `/outputs` 的文件另行保留。
+- 单步实验把明确指向文件的 `--output`、`--log` 及其 `-path`、`-file` 和下划线变体映射到本轮的 `/outputs`。若命令未提供这些参数，会检查入口脚本和直接导入的同目录模块。仅在能确认唯一的 argparse 文件默认值时补充，命令指定配置文件时不推断。多阶段实验保留这些参数的相对路径并在结束时导出对应文件。
+- 如实验必须写源码目录，可显式使用 `--run-experiment --writable-copy`，或在只读写入失败后确认 Agent 的临时副本重试建议。副本位于容器的 256 MiB 临时目录中，原仓库仍只读。副本运行结束时递归检查仓库根目录和实验目录下的 `log(s)/`、`result(s)/`、`output(s)/`，也检查这两处直接生成的常见模型文件。按内容对比原件，最多导出 256 个新增或内容改变的普通文件，跳过符号链接和未变的旧文件。导出的文件使用 `copy-` 前缀并替换 Windows 不兼容字符。
+- 环境规划提示会引导 Agent 为入口和关键模块生成语法检查，并用小样例验证跨库调用。实际预检内容以 `environment_plan.json` 的 `smoke_commands` 为准，旧计划不会自动更新。
+- 排查失败时，先查看 `error_summary`、`repairs`、`stderr_path` 和 `patch_paths`。仅针对回溯指向的仓库内 Python 文件生成确定性补丁，支持多余的文档字符串结尾引号、解析器能定位的缺失冒号、无参数 `.cuda()` 及常见 CUDA 设备字面量。容器在临时副本中核对文件摘要、应用补丁并编译。通过后的补丁会沿用到后续步骤。原始仓库保持只读，无法处理的错误会保留日志。
+- 实验失败或跳过时 CLI 返回非零退出码。实验命令成功且尚无复现判定时，`experiment_run.status` 为 `success`，总状态为 `incomplete`。指标提取、判定和复现报告仍为 `not_configured`。
 
 未传入 `--repo-url` 时系统自动发现仓库；传入后使用指定仓库覆盖自动选择结果。同一个 `job_id` 下如果报告文件已存在，渲染器会拒绝覆盖，请使用新的任务 ID 或清理对应任务目录。
 
@@ -463,7 +505,9 @@ artifacts/dsh-workspace/jobs/<job_id>/
 │  │  ├─ report.md
 │  │  └─ report.docx
 │  ├─ planning/、environment/            # 启用复现计划或环境构建时生成
-│  └─ reproduction/result.json          # 启用 --run-experiment 时生成
+│  └─ reproduction/                     # 启用 --run-experiment 时生成
+│     ├─ result.json                    # 阶段状态、命令、修复记录和文件位置
+│     └─ runs/<运行编号>/                # run.json、stdout.log、stderr.log、outputs/
 └─ repositories/
    └─ owner--repo/
 ```
@@ -485,11 +529,16 @@ artifacts/dsh-workspace/jobs/<job_id>/
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前预期：
+默认跳过真实容器测试。先启动 Docker 并准备本地镜像，然后在 PowerShell 中运行以下命令。
 
-```text
-140 passed
+```powershell
+docker pull python:3.11-slim
+$env:PAPER2RUN_TEST_DOCKER = "1"
+.\.venv\Scripts\python.exe -m pytest -q
+Remove-Item Env:PAPER2RUN_TEST_DOCKER
 ```
+
+在已支持 NVIDIA 容器的机器上，可以在运行 pytest 前同时设置 `$env:PAPER2RUN_TEST_GPU = "1"`，额外验证单卡探测、显存分配、写入与回读。测试后用 `Remove-Item Env:PAPER2RUN_TEST_GPU` 清除该开关。
 
 测试覆盖数据模型、PDF 解析、Prompt 安全、DSH Agent、流水线接口、仓库检查、报告生成、数据集准备、实验规格转换和 CLI 串联。仓库发现模块目前通过真实 GitHub 获取和克隆冒烟测试验证。
 
@@ -528,6 +577,7 @@ paper2run/
 │  │  ├─ extract_paper.md
 │  │  ├─ plan_reproduction.md
 │  │  ├─ plan_environment.md
+│  │  ├─ repair_runtime.md
 │  │  └─ reproduction_agent.md
 │  ├─ pipeline/
 │  │  ├─ __init__.py
@@ -554,6 +604,12 @@ paper2run/
 │  │  ├─ docker_config.py
 │  │  ├─ verifier.py
 │  │  ├─ agent.py
+│  │  ├─ commands.py
+│  │  ├─ outputs.py
+│  │  ├─ dataset.py
+│  │  ├─ spec_builder.py
+│  │  ├─ runner.py
+│  │  ├─ runtime_agent.py
 │  │  └─ workflow.py
 │  └─ reporting/
 │     └─ __init__.py
@@ -597,7 +653,7 @@ paper2run/
        → 复现结果报告
 ```
 
-`--run-experiment` 启用最后一段实验执行主流程。当前该流程的模块都通过 `ReproductionModules` 注入；`DefaultExperimentSpecBuilder` 和 `DefaultDatasetProvider` 已接入，尚未接入具体实现的阶段会返回 `not_configured`，并写入 `workspace/reproduction/result.json`，不会伪造成功结果。
+`--run-experiment` 启用最后一段实验执行主流程。当前该流程的模块都通过 `ReproductionModules` 注入；已接入命令筛选、数据准备、Docker 执行和运行诊断，尚未接入具体实现的阶段会返回 `not_configured`，并写入 `workspace/reproduction/result.json`，不会伪造成功结果。
 
 ## 3. 文件说明
 
@@ -618,6 +674,8 @@ paper2run/
 | `app/reproduction/models.py`     | 复现计划（含 `dataset_plan`）、环境方案、RunRequest/RunResult 和 ReproductionResult 模型 |
 | `app/reproduction/dataset.py`    | 本地/HTTP 数据集准备、路径安全、SHA256 和 CSV/TSV 行列数校验    |
 | `app/reproduction/spec_builder.py` | 将复现计划和 `dataset_plan` 转换为 `ExperimentSpec` / `DatasetRequest` |
+| `app/reproduction/commands.py`、`outputs.py` | 验证候选入口、限制最小实验轮数、将文件输出映射到容器可写目录 |
+| `app/reproduction/runner.py`、`runtime_agent.py` | 离线 Docker 执行、日志和产物留存、运行时诊断与受限重试 |
 | `app/reproduction/workflow.py`   | `ReproductionWorkflow` 和可插拔模块容器 `ReproductionModules`    |
 | `app/reporting/`                 | 生成 Markdown 和 Word 分析报告                                  |
 | `app/prompts/`                   | 存放论文抽取、复现计划、环境计划和环境 Agent 的中文 Prompt       |
@@ -639,9 +697,9 @@ paper2run/
 | 仓库检查 | `app/repo_inspection/` | 依赖、入口、运行命令、源码参数和实验条件比较 |
 | 复现环境 | `app/reproduction/` | 基础镜像预检、Dockerfile 修复 Agent、Docker 构建和验证 |
 | 数据准备 | `app/reproduction/dataset.py` | 本地文件/HTTP 数据准备、路径安全、SHA256 与 CSV/TSV 行列数校验 |
-| 沙箱执行 | `app/reproduction/runner.py` | Smoke Test 和受控沙箱执行（待实现） |
+| 沙箱执行 | `app/reproduction/runner.py` | Smoke Test、离线容器执行与失败诊断 |
 | 指标与判定 | `app/reproduction/metrics.py`、`app/reproduction/evaluator.py` | 指标提取、容差比较和复现判定（待实现） |
-| 实验规格 | `app/reproduction/spec_builder.py` | 把复现计划（含 `dataset_plan`）转换为 `ExperimentSpec` 和 `DatasetRequest`（实验命令筛选待补） |
+| 实验规格 | `app/reproduction/spec_builder.py` | 把复现计划（含 `dataset_plan`）转换为 `ExperimentSpec` 和 `DatasetRequest`，筛选已记录的 Python 命令 |
 | 报告生成 | `app/reporting/` | 分析报告和复现结果报告渲染 |
 
 每个人应只修改自己负责的模块目录。需要跨模块修改时，先与对应负责人确认。
@@ -714,7 +772,7 @@ ReproductionReportRenderer → list[Path]
 
 业务模块不要直接导入另一个业务模块的内部文件。实验执行模块通过 `ReproductionModules` 注入，装配入口在 `scripts/run_paper.py` 的 `_build_reproduction_modules()` 中，业务模块不需要修改主流程。
 
-`DefaultExperimentSpecBuilder` 已实现计划到 `ExperimentSpec` 的转换（包括 `dataset_plan` 到 `DatasetRequest`），但 `experiment_command` 的自动命令筛选仍待后续模块实现。
+`DefaultExperimentSpecBuilder` 已实现计划到 `ExperimentSpec` 的转换（包括 `dataset_plan` 到 `DatasetRequest`），并从仓库文档中筛选与计划匹配的 Python 命令。
 
 ## 5. 提交前检查
 
@@ -737,10 +795,12 @@ git rebase origin/main
 
 ## 1. 实验执行链路
 
-- 完善 `ExperimentSpecBuilder` 的实验命令筛选：结合 `RepoInspectionResult.run_commands` 和所选实验配置补齐 `experiment_command`。
-- 实现 `SandboxRunner`：受控 `docker run`、挂载限制、超时、日志和退出码收集。
-- 执行 Smoke Test 和最小实验，串通 `ReproductionWorkflow`。
-- 增加运行时失败后的 Agent 诊断循环，处理环境或实验失败后的自动诊断与修复。
+当前覆盖 Linux 容器内的 Python 单步及顺序多阶段实验，支持 CPU 或单张 NVIDIA GPU。
+
+- [x] `ExperimentSpecBuilder` 根据 `RepoInspectionResult.run_commands`、仓库入口和所选实验配置筛选命令，保留执行目录。
+- [x] `SandboxRunner` 限制 Docker 挂载、网络、资源和超时，保存日志与退出码。
+- [x] `ReproductionWorkflow` 串联 Smoke Test 和最小实验，检查未通过时跳过实验。
+- [x] 运行时 Agent 根据失败类别选择受限动作，按需确认后重试，保留原始运行记录。
 
 ## 2. 指标比较、判定与复现报告
 

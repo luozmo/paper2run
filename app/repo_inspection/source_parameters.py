@@ -34,7 +34,7 @@ SOURCE_SKIP_DIRECTORIES = SKIP_DIRECTORIES | {
 }
 
 SOURCE_DIRECTORIES = frozenset(
-    {"main", "config", "configs", "scripts", "bin"}
+    {"main", "src", "config", "configs", "scripts", "bin"}
 )
 
 OPTIMIZER_NAMES = frozenset(

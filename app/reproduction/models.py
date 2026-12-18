@@ -317,6 +317,29 @@ class MountSpec(BaseModel):
     read_only: bool = False
 
 
+class SmokeCheck(BaseModel):
+    """A previously successful check to replay after an image change."""
+
+    model_config = ConfigDict(extra="forbid")
+    command: list[str] = Field(min_length=1)
+    writable_copy: bool = False
+
+
+class PipelineSteps(BaseModel):
+    """Ordered Python argv around the selected training command."""
+    model_config = ConfigDict(extra="forbid")
+    before: list[list[str]] = Field(default_factory=list, max_length=4)
+    after: list[list[str]] = Field(default_factory=list, max_length=4)
+    source: str = ""
+
+
+class SourceEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    digest: str
+    replacements: list[tuple[int, int, str]]
+
+
 class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -327,11 +350,28 @@ class RunRequest(BaseModel):
     environment: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = Field(default=3600, ge=1)
     network_enabled: bool = False
+    probing: bool = False
+    writable_copy: bool = False
+    subdir: str = "."
+    previous_checks: list[SmokeCheck] = Field(default_factory=list)
+    pipeline: PipelineSteps | None = None
+    patches: list[SourceEdit] = Field(default_factory=list)
+    device: Literal["cpu", "cuda"] = "cpu"
 
 
 class RunResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    command: list[str] = Field(default_factory=list)
+    writable_copy: bool = False
+    subdir: str = "."
+    pipeline: PipelineSteps | None = None
+    device: Literal["cpu", "cuda"] = "cpu"
+    patch_paths: list[str] = Field(default_factory=list)
+    failed_step: int | None = Field(default=None, ge=1)
+    output_dir: str | None = None
+    repairs: list[str] = Field(default_factory=list)
+    rechecks: list[RunResult] = Field(default_factory=list)
     status: Literal["success", "failed", "timeout", "cancelled"]
     exit_code: int | None = None
     duration_seconds: float | None = Field(default=None, ge=0)
@@ -385,6 +425,14 @@ class ExperimentSpec(BaseModel):
     dataset_request: DatasetRequest | None = None
     smoke_commands: list[str] = Field(default_factory=list)
     experiment_command: list[str] | None = None
+    command_candidates: list[list[str]] = Field(default_factory=list)
+    # Working directories are relative to the unchanged repository mount.
+    candidate_subdirs: list[str] = Field(default_factory=list)
+    candidate_pipelines: list[PipelineSteps | None] = Field(default_factory=list)
+    pipeline: PipelineSteps | None = None
+    device: Literal["cpu", "auto", "cuda"] = "cpu"
+    experiment_subdir: str = "."
+    writable_copy: bool = False
     metric_targets: list[MetricTarget] = Field(default_factory=list)
     mounts: list[MountSpec] = Field(default_factory=list)
     environment: dict[str, str] = Field(default_factory=dict)
@@ -424,8 +472,10 @@ class ReproductionResult(BaseModel):
         "failed",
     ]
     stages: list[StageResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     dataset: DatasetResult | None = None
     smoke_runs: list[RunResult] = Field(default_factory=list)
+    device_probe: RunResult | None = None
     experiment_run: RunResult | None = None
     observations: list[MetricObservation] = Field(default_factory=list)
     verdict: ReproductionVerdict | None = None
