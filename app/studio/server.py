@@ -1,0 +1,354 @@
+"""Local, same-origin API and packaged web assets. No public network listener."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pymupdf
+from pydantic import ValidationError
+
+from app.config import ARTIFACTS_DIR
+
+from . import papers, quartet, team
+from .jobs import Conflict, Jobs, public
+
+WEB = Path(__file__).parent / "web"
+MAX_PDF = 32 * 1024 * 1024
+MAX_JSON = 5 * 1024 * 1024
+FILES = {
+    "cover": "cover.png",
+    "paper": "paper.pdf",
+    "events": "events.jsonl",
+    "original": "workspace/import.json",
+    "analysis": "workspace/result.json",
+    "discovery": "workspace/discovery.json",
+    "plan": "workspace/planning/reproduction_plan.json",
+    "spec": "workspace/planning/spec.json",
+    "environment": "workspace/environment/environment_plan.json",
+    "build": "workspace/environment/build.log",
+    "dockerfile": "workspace/environment/Dockerfile",
+    "result": "workspace/reproduction/result.json",
+    "measurements": "workspace/reproduction/fit.json",
+    "comparison": "workspace/reproduction/comparison.md",
+    "snapshot": "workspace/reproduction/reproduction.json",
+    "conclusion": "workspace/reproduction/reproduction_report.md",
+    "data": "workspace/reproduction/points.csv",
+    "markdown": "workspace/report/report.md",
+    "word": "workspace/report/report.docx",
+}
+
+
+def outputs(job):
+    directory = job.directory.resolve()
+    known = dict(FILES)
+    for i in range(1, job.state.get("revision", 0) + 1):
+        known[f"revision-{i}"] = f"workspace/planning/revision-{i}.json"
+    if job.state["source"] == "dsh":
+        for index, raw in enumerate(
+            (job.state.get("result") or {}).get("report_paths", [])
+        ):
+            path = Path(raw)
+            path = path if path.is_absolute() else job.workspace / path
+            if (
+                path.resolve().is_relative_to(
+                    (job.workspace / "reproduction").resolve()
+                )
+                and path.suffix in {".md", ".json", ".docx", ".png", ".csv"}
+                and path.resolve()
+                not in {(directory / item).resolve() for item in known.values()}
+            ):
+                known[f"report-{index}"] = path
+    return {
+        name: directory / path
+        for name, path in known.items()
+        if (directory / path).resolve().is_relative_to(directory)
+        and (directory / path).is_file()
+    }
+
+
+def import_record(job, body):
+    try:
+        papers.review_file(job, body)
+    except ValidationError as exc:
+        errors = exc.errors(include_input=False, include_url=False)
+        location = ".".join(map(str, errors[0]["loc"]))
+        raise ValueError(f"文件与项目格式不一致，请核对字段 {location}。") from None
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("请使用 UTF-8 编码的有效 JSON 文件。") from None
+
+
+def save_dataset(job, prompt_id, data):
+    with job.gate:
+        prompt = job.state.get("prompt")
+        if not prompt or prompt["id"] != prompt_id or "run" not in prompt["actions"]:
+            raise Conflict("数据准备步骤已结束。")
+        request = job.state.get("execution", {}).get("dataset")
+        if not request or request.get("source_url") or request.get("expected_files"):
+            raise ValueError("此操作仅适用于一个本地数据文件。")
+        root = (job.workspace / "dataset").resolve()
+        dest = (job.workspace / request["target_relative_path"]).resolve()
+        if (
+            root.parent != job.workspace.resolve()
+            or dest.parent != root
+            or not dest.name
+        ):
+            raise ValueError("请核对实验规格中的数据路径。")
+        checksum = hashlib.sha256(data).hexdigest()
+        if request.get("expected_sha256") and checksum != request["expected_sha256"]:
+            raise ValueError("文件校验值与计划不匹配，请核对数据版本。")
+        root.mkdir(exist_ok=True)
+        if dest.exists() and not job.state.get("provided_data"):
+            raise Conflict("目标位置已有数据，已保留原文件。")
+        temp = root / (".incoming-" + prompt_id)
+        temp.write_bytes(data)
+        temp.replace(dest)
+        job.update(provided_data={"bytes": len(data), "sha256": checksum})
+
+
+class Studio(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def __init__(
+        self,
+        port=8765,
+        *,
+        root=ARTIFACTS_DIR / "studio",
+        evaluation=ARTIFACTS_DIR / "evaluation",
+    ):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.jobs = Jobs(root)
+        self.evaluation = evaluation
+        self.authorities = {
+            f"{host}:{self.server_port}" for host in ("127.0.0.1", "localhost")
+        }
+
+    def benchmark(self):
+        path = self.evaluation / "summary.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Studio
+    server_version = "Paper2Run"
+    sys_version = ""
+    timeout = 20
+
+    def log_message(self, *args):
+        pass
+
+    def send_bytes(self, data, content_type, code=200, filename=None):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        )
+        if filename:
+            self.send_header(
+                "Content-Disposition", f'attachment; filename="{filename}"'
+            )
+        self.end_headers()
+        self.wfile.write(data)
+
+    def respond(self, value, code=200):
+        self.send_bytes(
+            json.dumps(value, allow_nan=False, ensure_ascii=False).encode(),
+            "application/json; charset=utf-8",
+            code,
+        )
+
+    def body(self, limit):
+        size = int(self.headers.get("Content-Length", 0))
+        if not 0 < size <= limit or "Transfer-Encoding" in self.headers:
+            raise ValueError("文件为空或超过大小限制。")
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            raise ValueError("文件传输不完整。")
+        return raw
+
+    def request_check(self):
+        host = self.headers.get("Host", "")
+        return (
+            host in self.server.authorities
+            and self.headers.get("Origin", "http://" + host) == "http://" + host
+            and self.headers.get("Sec-Fetch-Site", "none") in {"same-origin", "none"}
+            and (self.command == "GET" or self.headers.get("X-Paper2Run") == "studio")
+        )
+
+    def do_GET(self):
+        try:
+            if not self.request_check():
+                return self.respond({"error": "仅允许本机同源操作。"}, 403)
+            path = urlsplit(self.path).path
+            if self.command == "POST":
+                return self.post(path)
+            jobs = self.server.jobs
+            if path == "/api/home":
+                return self.respond(
+                    {
+                        "jobs": jobs.list(),
+                        "capacity": team.capacity(),
+                        "series": quartet.series_data(),
+                        "benchmark": self.server.benchmark(),
+                    }
+                )
+            if re.fullmatch(
+                r"/api/evidence/batches/[0-9TZ.]+/[a-z0-9_-]+/[0-9]+", path
+            ):
+                file = (
+                    self.server.evaluation
+                    / path.removeprefix("/api/evidence/")
+                    / "check.json"
+                )
+                return self.send_bytes(
+                    file.read_bytes(), "application/json", filename="check.json"
+                )
+            if path == "/api/evaluation":
+                return self.respond(self.server.benchmark())
+            preview = re.fullmatch(r"/api/papers/([a-z0-9_-]+)", path)
+            if preview:
+                paper = self.server.evaluation / "papers" / (preview[1] + ".pdf")
+                cache = self.server.evaluation / "covers" / (preview[1] + ".png")
+                if not cache.is_file() or cache.stat().st_mtime < paper.stat().st_mtime:
+                    cache.parent.mkdir(exist_ok=True)
+                    with pymupdf.open(paper) as pdf:
+                        scale = 190 / pdf[0].rect.width
+                        pdf[0].get_pixmap(matrix=pymupdf.Matrix(scale, scale)).save(
+                            cache
+                        )
+                return self.send_bytes(cache.read_bytes(), "image/png")
+            match = re.fullmatch(r"/api/jobs/([0-9a-f]{16})(?:/files/([\w-]+))?", path)
+            if match:
+                job = jobs.jobs[match[1]]
+                snapshot = job.snapshot()
+                files = outputs(job)
+                if not match[2]:
+                    return self.respond({**snapshot, "files": list(files)})
+                file = files[match[2]]
+                name = None if match[2] == "cover" else match[2] + file.suffix
+                return self.send_bytes(
+                    file.read_bytes(),
+                    mimetypes.guess_type(file)[0] or "application/octet-stream",
+                    filename=name,
+                )
+            asset = path[1:] or "index.html"
+            if re.fullmatch(r"[\w-]+\.(css|js|html|svg|png|woff2)", asset):
+                media = {
+                    ".js": "text/javascript",
+                    ".svg": "image/svg+xml",
+                    ".css": "text/css",
+                    ".html": "text/html",
+                }
+                file = WEB / asset
+                return self.send_bytes(
+                    file.read_bytes(),
+                    media.get(file.suffix, mimetypes.guess_type(file)[0]),
+                )
+            raise KeyError()
+        except (KeyError, FileNotFoundError):
+            self.respond({"error": "没有找到这份记录。"}, 404)
+        except Conflict as exc:
+            self.respond({"error": str(exc)}, 409)
+        except (ValueError, RecursionError) as exc:
+            self.respond({"error": public(exc)}, 400)
+        except (ConnectionError, TimeoutError):
+            return
+        except OSError:
+            self.respond({"error": "本地读写失败，请检查可用空间和目录权限。"}, 500)
+
+    do_POST = do_GET
+
+    def post(self, path):
+        jobs = self.server.jobs
+        if path == "/api/jobs/quartet":
+            job = jobs.start("quartet", quartet.TITLE, quartet.start)
+        elif path in {"/api/jobs/pdf", "/api/jobs/dsh"}:
+            dsh = path.endswith("dsh")
+            if dsh and not team.capacity()["dsh"]:
+                raise ValueError("当前未找到 DSH，请先检查运行配置。")
+            body = self.body(MAX_PDF)
+            if b"%PDF-" not in body[:1024]:
+                raise ValueError("文件不是有效的 PDF。")
+            root = self.server.evaluation
+            job = jobs.start(
+                "dsh" if dsh else "pdf",
+                "读取论文",
+                lambda j: papers.analyze(j, body, dsh=dsh, evaluation=root),
+            )
+        elif path == "/api/jobs/import":
+            data = self.body(MAX_JSON)
+            job = jobs.start("import", "读取记录", lambda j: import_record(j, data))
+        elif item := re.fullmatch(
+            r"/api/jobs/([0-9a-f]{16})/dataset/([0-9a-f]{32})", path
+        ):
+            job = jobs.jobs[item[1]]
+            save_dataset(job, item[2], self.body(64 * 1024 * 1024))
+        elif path.startswith("/api/sample/"):
+            key = path.rsplit("/", 1)[1]
+            if not re.fullmatch("[a-z0-9_-]+", key):
+                raise KeyError()
+            file = self.server.evaluation / "papers" / (key + ".pdf")
+            if not file.is_file() or file.stat().st_size > MAX_PDF:
+                raise KeyError()
+            root = self.server.evaluation
+            job = jobs.start(
+                "pdf",
+                "读取论文",
+                lambda j: papers.analyze(j, file.read_bytes(), evaluation=root),
+            )
+        else:
+            match = re.fullmatch(
+                r"/api/jobs/([0-9a-f]{16})/(stop|decide|restart)", path
+            )
+            if not match:
+                raise KeyError()
+            job = jobs.jobs[match[1]]
+            if match[2] == "restart":
+                source = job.state["source"]
+                root = self.server.evaluation
+                if source in {"pdf", "dsh"}:
+                    original = outputs(job)["paper"]
+                    job = jobs.start(
+                        source,
+                        job.state["title"],
+                        lambda j: papers.analyze(
+                            j,
+                            original.read_bytes(),
+                            dsh=source == "dsh",
+                            evaluation=root,
+                        ),
+                    )
+                elif source == "import":
+                    original = outputs(job)["original"]
+                    job = jobs.start(
+                        "import",
+                        "读取记录",
+                        lambda j: import_record(j, original.read_bytes()),
+                    )
+                else:
+                    job = jobs.start("quartet", quartet.TITLE, quartet.start)
+            elif match[2] == "decide":
+                decision = json.loads(self.body(64 * 1024))
+                if not isinstance(decision, dict):
+                    raise ValueError("提交内容无效。")
+                if (
+                    job.state["source"] == "quartet"
+                    and decision.get("action") == "revise"
+                ):
+                    metric, percent = str(decision.get("value", "")).split("/")
+                    quartet.plan_for(metric, float(percent) / 100)
+                job.decide(decision)
+            else:
+                job.stop()
+        return self.respond({"id": job.directory.name})

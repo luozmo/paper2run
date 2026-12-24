@@ -1,0 +1,372 @@
+"""Local paper reading and optional network analysis through the project services."""
+
+from __future__ import annotations
+
+import json
+import re
+from contextlib import ExitStack
+from pathlib import Path
+
+import pymupdf
+
+from app.models import PaperMetadata, PaperReport, RepoCandidate
+from app.pdf_loader import load_pdf
+
+# isort: split
+# Initialize the shared workflow before pipeline imports its protocols.
+from app.reproduction import ReproductionPlan, ReproductionResult, RunResult
+
+# isort: split
+from app.pipeline import Paper2RunPipeline
+from app.repo_discovery import (
+    GitHubApiError,
+    GitHubRepoDiscovery,
+    RepositoryDiscoveryError,
+)
+from app.repo_inspection import RepositoryInspector
+from app.reporting import PaperReportRenderer
+from scripts import run_paper
+
+from .evaluation.cases import CASES, ROOT
+from .evaluation.materials import snapshot
+from .jobs import Job, save_json
+
+
+class PaperLinks:
+    """Let discovery rank paper URLs using its existing offline fallback."""
+
+    def get_repository(self, owner, name):
+        raise GitHubApiError("本地模式")
+
+    def search_repositories(self, query, *, limit):
+        return []
+
+
+def printed_title(page):
+    # Keep large horizontal text near the top, including wrapped titles and small caps.
+    lines = []
+    for block in page.get_text("dict", flags=0)["blocks"]:
+        for line in block.get("lines", []):
+            if line["dir"][0] < 0.95 or line["bbox"][1] > page.rect.height * 0.48:
+                continue
+            text = "".join(s["text"] for s in line["spans"]).strip()
+            if len(text) > 3:
+                lines.append(
+                    (max(s["size"] for s in line["spans"]), line["bbox"][1], text)
+                )
+    if not lines:
+        return ""
+    size, top, _ = max(lines, key=lambda item: item[0])
+    return (
+        " ".join(
+            s for fs, y, s in lines if fs >= size * 0.93 and abs(top - y) < size * 4
+        )
+        if size >= 12
+        else ""
+    )
+
+
+def read_paper(path: Path):
+    with pymupdf.open(path) as pdf:
+        if pdf.needs_pass:
+            raise ValueError("PDF 已加密，请先在本地解锁。")
+        if not pdf.is_pdf or not 0 < len(pdf) <= 250:
+            raise ValueError("请选择 1 至 250 页的 PDF。")
+        first = pdf[0]
+        heading = printed_title(first)
+        ratio = min(1, 500 / max(first.rect.width, first.rect.height))
+        first.get_pixmap(matrix=pymupdf.Matrix(ratio, ratio), alpha=False).save(
+            path.with_name("cover.png")
+        )
+        # Hidden hyperlink targets are common in papers with "Code" links.
+        links = [
+            entry.get("uri", "")
+            for p in pdf
+            for entry in p.get_links()
+            if "github.com/" in entry.get("uri", "").lower()
+        ]
+    doc = load_pdf(path)
+    text = "\n\n".join(p.text for p in doc.pages)
+    title = doc.metadata.get("title", "").strip()
+    if not title or title.casefold() in {"untitled", "anonymous", "paper"}:
+        title = heading or next(
+            (
+                s.strip()
+                for s in doc.pages[0].text.splitlines()
+                if len(s.strip()) >= 10
+                and not s.lower().startswith(
+                    ("arxiv:", "preprint", "http", "published as")
+                )
+            ),
+            "",
+        )
+    paper = PaperMetadata(title=title[:320] or "未识别标题")
+    if not text.strip():
+        raise ValueError(
+            "没有可提取的文字，可能是扫描件。请先做 OCR 或选择有文字层的版本。"
+        )
+    return paper, text + "\n" + "\n".join(dict.fromkeys(links)), doc
+
+
+def offline_candidates(paper, text):
+    return GitHubRepoDiscovery(client=PaperLinks()).discover(
+        paper=paper, paper_text=text
+    )
+
+
+def render(job, report):
+    out = job.workspace / "report"
+    out.mkdir(exist_ok=True)
+    PaperReportRenderer().render(report=report, output_dir=out)
+    save_json(job.workspace / "result.json", report.model_dump(mode="json"))
+
+
+class ReviewedDiscovery:
+    """Feed exactly the candidate set the person reviewed into the pipeline."""
+
+    def __init__(self, service, candidates):
+        self.service = service
+        self.candidates = candidates
+
+    def discover(self, *, paper, paper_text):
+        return self.candidates
+
+    def acquire(self, *, repo_url):
+        return self.service.acquire(repo_url=repo_url)
+
+
+def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
+    path = job.directory / "paper.pdf"
+    path.write_bytes(content)
+    job.log("论文", "正在本地读取 PDF")
+    try:
+        paper, text, doc = read_paper(path)
+    except (pymupdf.FileDataError, RuntimeError) as exc:
+        raise ValueError("无法打开 PDF，请检查文件是否完整。") from exc
+    save_json(job.workspace / "paper_text.json", doc.model_dump(mode="json"))
+    job.log(
+        "论文",
+        f"已读取 {doc.page_count} 页",
+        title=paper.title,
+        pages=doc.page_count,
+        excerpt=text[:900],
+        has_cover=True,
+    )
+    agent = None
+    if dsh:
+        job.ask(
+            "论文",
+            "将论文内容发送给已配置的 DSH 模型，可能产生费用。是否继续？",
+            ["send"],
+        )
+        agent = run_paper.PaperAnalysisAgent(job_root=job.directory.parent)
+        job.log("论文", "正在通过 DSH 提取论文信息")
+        analyzed = agent.analyze_pdf_with_context(path, job_id=job.directory.name)
+        report = analyzed.report.model_copy(update={"selected_repo_url": None})
+        paper = report.paper
+    else:
+        report = PaperReport(
+            paper=paper,
+            warnings=["本地读取仅提取标题、页面和仓库链接，未调用模型抽取参数。"],
+        )
+    discovery = GitHubRepoDiscovery(repository_root=job.directory / "repositories")
+    options = offline_candidates(paper, text)
+    automatic = list(options)
+
+    def save_ranking():
+        save_json(
+            job.workspace / "discovery.json",
+            [c.model_dump(mode="json") for c in automatic],
+        )
+
+    save_ranking()
+    search_done = False
+    pinned = {
+        c.repo_url.lower(): c
+        for c in CASES
+        if not dsh and c.archive(evaluation).is_file()
+    }
+    while True:
+        actions = (
+            ["finish", "manual", "rename"]
+            + (["choose"] if options else [])
+            + ([] if search_done else ["search"])
+        )
+        response = job.ask(
+            "仓库选择",
+            "核对论文与代码仓库",
+            actions,
+            options=[item.url for item in options],
+            title=paper.title,
+            cached={
+                o.url: pinned[o.url.lower()].commit
+                for o in options
+                if o.url.lower() in pinned
+            },
+            candidates=[o.model_dump(mode="json") for o in options],
+        )
+        action = response["action"]
+        if action == "rename" and response["value"]:
+            paper = paper.model_copy(update={"title": response["value"][:320]})
+            report = report.model_copy(update={"paper": paper})
+            search_done = False
+            job.log("论文", "已更新论文标题", title=paper.title)
+            continue
+        if action == "search":
+            if response["value"]:
+                paper = paper.model_copy(update={"title": response["value"][:320]})
+                report = report.model_copy(update={"paper": paper})
+            job.log("仓库发现", "正在查询 GitHub", repo_warning="")
+            try:
+                options = discovery.discover(paper=paper, paper_text=text)
+                automatic = list(options)
+                save_ranking()
+                search_done = True
+            except RepositoryDiscoveryError:
+                job.log(
+                    "仓库发现",
+                    "查询未完成",
+                    repo_warning="GitHub 暂不可用。可重试、指定公开仓库或仅保留论文分析。",
+                )
+            continue
+        if action == "manual":
+            url = response["value"].strip().rstrip("/")
+            if not re.fullmatch(
+                r"https://github\.com/[a-zA-Z0-9-]+/[a-zA-Z0-9_][\w.-]*", url
+            ):
+                job.update(
+                    repo_warning="请提供完整的 https://github.com/作者/项目 地址。"
+                )
+                continue
+            options = [RepoCandidate(url=url, notes="手动指定，未核实来源")] + [
+                i for i in options if i.url != url
+            ]
+            job.update(repo_warning="")
+            continue
+        if action == "finish":
+            report = report.model_copy(update={"repo_candidates": automatic})
+            render(job, report)
+            job.log("分析报告", "已生成论文分析报告，未下载仓库", analysis=True)
+            return
+        selected = response["value"]
+        break
+    job.log("仓库获取", f"已确认 {selected}", repository=selected)
+    # The approved URL and the untouched discovery ranking serve different purposes.
+    report = report.model_copy(update={"selected_repo_url": selected})
+    with ExitStack() as stack:
+        service = ReviewedDiscovery(discovery, automatic)
+        if (case := pinned.get(selected.lower())) is not None:
+            from .evaluation.benchmark import PinnedSource
+
+            job.log("仓库获取", f"使用本地静态快照 {case.commit}", commit=case.commit)
+            folder = stack.enter_context(snapshot(case, evaluation))
+            service = PinnedSource(automatic, selected, folder)
+        pipeline = Paper2RunPipeline(
+            discovery=service,
+            inspector=RepositoryInspector(),
+            renderer=PaperReportRenderer(),
+            progress=job.log,
+        )
+        context = pipeline.run_with_context(
+            paper=report, paper_text=text, output_dir=job.workspace / "report"
+        )
+    report = context.report
+    save_json(job.workspace / "result.json", report.model_dump(mode="json"))
+    info = report.repo_inspection
+    job.log(
+        "分析报告",
+        "已完成仓库检查",
+        analysis=True,
+        inspection={
+            "dependencies": len(info.dependencies),
+            "entries": [e.path for e in info.entry_points][:20],
+            "commands": info.run_commands[:20],
+            "warnings": info.warnings[:10],
+        },
+    )
+    if agent:
+        from .team import plan_and_run
+
+        plan_and_run(job, agent, context, text)
+
+
+def compatible_result(raw):
+    # Older checkouts know the common fields. Preserve newer fields in import.json.
+    top = {"warnings", "device_probe"} - ReproductionResult.model_fields.keys()
+    extra = {
+        "command",
+        "writable_copy",
+        "subdir",
+        "pipeline",
+        "device",
+        "patch_paths",
+        "failed_step",
+        "output_dir",
+        "repairs",
+        "rechecks",
+    } - RunResult.model_fields.keys()
+    doc = {k: v for k, v in raw.items() if k not in top}
+
+    def core(run):
+        return (
+            {k: v for k, v in run.items() if k not in extra}
+            if isinstance(run, dict)
+            else run
+        )
+
+    if isinstance(doc.get("smoke_runs"), list):
+        doc["smoke_runs"] = [core(r) for r in doc["smoke_runs"]]
+    doc["experiment_run"] = core(doc.get("experiment_run"))
+    return ReproductionResult.model_validate(doc)
+
+
+def review_file(job: Job, data: bytes):
+    """Imported records never trigger an external call or run their commands."""
+    raw = json.loads(data)
+    if not isinstance(raw, dict):
+        raise TypeError("请选择单份 Paper2Run 计划或结果 JSON。")
+    if "stages" in raw:
+        result = compatible_result(raw)
+        doc = result.model_dump(mode="json")
+        (job.workspace / "import.json").write_bytes(data)
+        if isinstance(raw.get("warnings"), list):
+            doc["warnings"] = [s for s in raw["warnings"] if isinstance(s, str)]
+        job.log(
+            "结果",
+            "已读取外部复现结果，未在本机重新运行",
+            title=result.experiment_name,
+            result=doc,
+        )
+    elif "paper_title" in raw:
+        plan = ReproductionPlan.model_validate(raw)
+        if len({c.candidate_id for c in plan.experiment_candidates}) != len(
+            plan.experiment_candidates
+        ):
+            raise ValueError("计划含重复候选编号，请核对。")
+        (job.workspace / "import.json").write_bytes(data)
+        answer = job.ask(
+            "复现计划",
+            "选择要保留的实验",
+            ["approve"],
+            options=[c.candidate_id for c in plan.experiment_candidates] or ["default"],
+            plan=plan.model_dump(mode="json"),
+            title=plan.paper_title,
+        )
+        if plan.experiment_candidates:
+            plan = run_paper._select_reproduction_candidate(plan, answer["value"])
+        folder = job.workspace / "planning"
+        folder.mkdir(exist_ok=True)
+        doc = plan.model_dump(mode="json")
+        save_json(folder / "reproduction_plan.json", doc)
+        job.log("复现计划", "已保存选定的计划，未启动实验", plan=doc)
+    else:
+        report = PaperReport.model_validate(raw)
+        (job.workspace / "import.json").write_bytes(data)
+        render(job, report)
+        job.log(
+            "分析报告",
+            "已重新导出分析报告",
+            title=report.paper.title,
+            analysis=True,
+            repository=report.selected_repo_url,
+        )

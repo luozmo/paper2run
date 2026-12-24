@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Paper2Run · 工作台</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/base.css" />
+    <link rel="stylesheet" href="/task.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a href="#main" class="skip">跳到主内容</a>
+    <header>
+      <div class="container top">
+        <a class="brand" href="#/"
+          ><img width="32" height="32" src="/mark.svg" alt="" />Paper2Run</a
+        >
+        <nav aria-label="主导航">
+          <a href="#/" data-route="home">工作台</a
+          ><a href="#/history" data-route="history">任务记录</a
+          ><a href="#/evaluation" data-route="evaluation">评测集</a>
+        </nav>
+        <button type="button" class="plain health" data-click="environment">
+          <span class="signal"></span>本地环境<svg
+            class="icon"
+            aria-hidden="true"
+          >
+            <use href="icons.svg#chevron-down" />
+          </svg>
+        </button>
+      </div>
+    </header>
+    <main tabindex="-1" id="main" class="container"></main>
+    <p role="status" aria-live="polite" id="feedback" hidden></p>
+    <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+    <input id="file" type="file" hidden />
+  </body>
+</html>
