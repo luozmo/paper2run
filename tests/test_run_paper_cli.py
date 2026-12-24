@@ -709,7 +709,10 @@ def test_main_run_experiment_wires_reproduction_workflow(
 
     def fake_run(self, *, request):
         calls.append(request)
-        return RunResult(status="success", exit_code=0)
+        stdout = self.workspace / "reproduction" / "runs" / "fake" / "stdout.log"
+        stdout.parent.mkdir(parents=True, exist_ok=True)
+        stdout.write_text("test_mse=0.1\n", encoding="utf-8")
+        return RunResult(status="success", exit_code=0, stdout_path=str(stdout))
 
     monkeypatch.setattr(run_paper_module.DockerSandboxRunner, "run", fake_run)
     dataset_path = workspace / "dataset" / "tiny.csv"
@@ -727,21 +730,26 @@ def test_main_run_experiment_wires_reproduction_workflow(
 
     captured = capsys.readouterr()
     assert "[实验执行]" in captured.err
-    assert "主流程返回状态：incomplete" in captured.err
+    assert "主流程返回状态：reproduced" in captured.err
 
     result_path = workspace / "reproduction" / "result.json"
     assert result_path.is_file()
     payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["status"] == "incomplete"
+    assert payload["status"] == "reproduced"
     statuses = {stage["stage"]: stage["status"] for stage in payload["stages"]}
     assert statuses == {
         "dataset": "completed",
         "smoke_test": "completed",
         "experiment": "completed",
-        "metrics": "not_configured",
-        "evaluation": "not_configured",
-        "report": "not_configured",
+        "metrics": "completed",
+        "evaluation": "completed",
+        "report": "completed",
     }
+    assert payload["verdict"]["status"] == "reproduced"
+    assert payload["observations"][0]["value"] == 0.1
+    assert (workspace / "reproduction" / "reproduction.json").is_file()
+    assert (workspace / "reproduction" / "reproduction_report.md").is_file()
+    assert (workspace / "reproduction" / "comparison.md").is_file()
     assert payload["dataset"]["status"] == "available"
     assert [call.timeout_seconds for call in calls] == [60, 1800]
     assert calls[1].command == ["python", "train.py", "--batch_size", "128"]
@@ -794,7 +802,10 @@ Path(sys.argv[6], 'weight.txt').write_text(str(weight))
     run = result["experiment_run"]
     assert run["command"][3] == "1"
     assert float((Path(run["output_dir"]) / "weight.txt").read_text()) == pytest.approx(0.92)
-    assert result["status"] == "incomplete"
+    # train.py 不输出任何指标，指标提取阶段失败，整体判定为 failed。
+    assert result["status"] == "failed"
+    statuses = {stage["stage"]: stage["status"] for stage in result["stages"]}
+    assert statuses["metrics"] == "failed"
 
 
 def test_cli_selects_script_and_falls_back_without_rewriting_training_input(tmp_path, monkeypatch):

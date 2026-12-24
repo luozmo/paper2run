@@ -24,6 +24,8 @@ from app.reporting import PaperReportRenderer
 from app.reproduction.agent import EnvironmentRepairAgent
 from app.reproduction.commands import limit_epochs
 from app.reproduction.dataset import DefaultDatasetProvider
+from app.reproduction.evaluation import DefaultReproductionEvaluator
+from app.reproduction.metrics import DefaultMetricExtractor
 from app.reproduction.models import (
     DatasetPlan,
     EnvironmentPlan,
@@ -31,6 +33,7 @@ from app.reproduction.models import (
     ReproductionPlan,
 )
 from app.reproduction.preflight import preflight_base_image
+from app.reproduction.report import DefaultReproductionReportRenderer
 from app.reproduction.runner import DockerSandboxRunner
 from app.reproduction.runtime_agent import RuntimeRepairAgent, dependency_failure_hint
 from app.reproduction.spec_builder import DefaultExperimentSpecBuilder
@@ -566,6 +569,9 @@ def _build_reproduction_modules(
             auto_repair=auto_repair, auto_rebuild=auto_rebuild,
             workspace=workspace, reasoner=reasoner, confirm=confirm, rebuild=rebuild,
         ),
+        metric_extractor=DefaultMetricExtractor(),
+        evaluator=DefaultReproductionEvaluator(),
+        report_renderer=DefaultReproductionReportRenderer(),
     )
 
 

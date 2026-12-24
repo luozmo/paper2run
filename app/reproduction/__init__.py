@@ -23,6 +23,9 @@ from app.reproduction.models import (
     RunResult,
     StageResult,
 )
+from app.reproduction.evaluation import DefaultReproductionEvaluator
+from app.reproduction.metrics import DefaultMetricExtractor
+from app.reproduction.report import DefaultReproductionReportRenderer
 from app.reproduction.workflow import ReproductionModules, ReproductionWorkflow
 
 __all__ = [
@@ -49,4 +52,7 @@ __all__ = [
     "StageResult",
     "ReproductionModules",
     "ReproductionWorkflow",
+    "DefaultMetricExtractor",
+    "DefaultReproductionEvaluator",
+    "DefaultReproductionReportRenderer",
 ]
