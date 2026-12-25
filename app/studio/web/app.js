@@ -1,12 +1,6 @@
 import { $, esc, icon, api, active, popup, notify } from "./ui.js";
-import {
-  home,
-  historyPage,
-  filtered,
-  environment,
-  evaluation,
-  casePage,
-} from "./home.js";
+import { home, historyPage, filtered } from "./home.js";
+import { settings, permission } from "./settings.js";
 import { jobPage, selected } from "./task.js";
 
 let data,
@@ -24,6 +18,8 @@ async function route(refresh = false) {
   const name = path || "home";
   const jobRoute = name === "job";
   const mainNav = jobRoute ? "history" : name;
+  const settingsLink = $('a[data-route="settings"]');
+  settingsLink.href = jobRoute ? "#/settings/" + id : "#/settings";
   for (const nav of document.querySelectorAll("nav a")) {
     if (nav.dataset.route === mainNav) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
@@ -40,18 +36,26 @@ async function route(refresh = false) {
       if (refresh && job?.id === id && job.version === j.version) return;
       if (job?.prompt?.id !== j.prompt?.id) modal.close();
       job = j;
-      page.innerHTML = jobPage(j);
+      const capabilities =
+        !active(j) &&
+        j.checkpoint &&
+        ["analysis", "environment", "review", "build", "execution"].includes(
+          j.checkpoint,
+        )
+          ? await api("setup")
+          : null;
+      if (token !== epoch) return;
+      page.innerHTML = jobPage(j, capabilities);
       document.title = j.title + " · Paper2Run";
     } else {
       job = null;
-      page.innerHTML =
-        name === "evaluation"
-          ? id
-            ? casePage(data, id)
-            : evaluation(data)
-          : name === "history"
-            ? historyPage(data)
-            : home(data);
+      if (name === "settings") {
+        const info = await api("setup" + (refresh ? "" : "/check"));
+        if (token !== epoch) return;
+        page.innerHTML = settings(info, data.capacity, id);
+        if (info.last.running) timer = setTimeout(() => route(true), 1200);
+      } else
+        page.innerHTML = name === "history" ? historyPage(data) : home(data);
       document.title =
         (page.querySelector("h1")?.textContent || "工作台") + " · Paper2Run";
     }
@@ -82,14 +86,9 @@ function askForm(kind) {
     fields = `<label>${manual ? "公开仓库地址" : "论文标题"}<input name="value" type="${manual ? "url" : "text"}" maxlength="320" required autofocus placeholder="${manual ? "https://github.com/owner/repo" : ""}" value="${manual ? "" : esc(job.title)}"></label>`;
     submit = manual ? "加入候选" : "保存标题";
   } else if (kind === "revise") {
-    const local = job.source === "quartet";
-    title = local ? "调整指标与容差" : "修改计划";
-    fields = local
-      ? `<label>比较指标<select name="metric"><option value="slope">回归斜率</option><option value="r2" ${job.plan.metric.name.includes("R²") ? "selected" : ""}>决定系数 R²</option></select></label>
- <label>相对容差（%）<input required name="percent" type="number" min="0.001" max="25" step="any" value="${Number((job.plan.tolerance_relative * 100).toPrecision(8))}"></label>
- <small>范围 0.001% 至 25%。容差是本地评测约定，原文未指定。</small>`
-      : `<label>修改意见<textarea required name="value" rows="5" maxlength="3000" autofocus></textarea></label>`;
-    submit = local ? "更新计划" : "重新生成";
+    title = "修改计划";
+    fields = `<label>修改意见<textarea required name="value" rows="5" maxlength="3000" autofocus></textarea></label><p class="sub">重新生成将调用模型，可能产生费用。</p>`;
+    submit = "重新生成";
   } else {
     title = "停止当前任务？";
     fields = `<p>已完成的记录将保留。正在运行的外部操作可能需要等到当前步骤结束。</p>`;
@@ -114,7 +113,15 @@ async function perform(fn) {
   try {
     await fn();
   } catch (e) {
-    notify(e.message);
+    if (modal.open) {
+      let warning = modal.querySelector(".error");
+      if (!warning) {
+        warning = document.createElement("p");
+        warning.className = "error";
+        modal.append(warning);
+      }
+      warning.textContent = e.message;
+    } else notify(e.message);
   } finally {
     if (show && pressed.isConnected) {
       pressed.innerHTML = old;
@@ -165,7 +172,22 @@ document.addEventListener("click", (e) => {
   if (action === "close") return modal.close();
   if (action === "retry") return route();
   if (action === "restart") return perform(() => create(job.id + "/restart"));
-  if (action === "environment") return environment(data.capacity);
+  if (action === "check-setup") return perform(() => route());
+  if (action === "configure") return perform(() => permission(el.dataset.id));
+  if (action === "approve-setup")
+    return perform(async () => {
+      await api("setup/confirm", {
+        action: el.dataset.id,
+        ticket: el.dataset.ticket,
+      });
+      modal.close();
+      await route(true);
+    });
+  if (action === "resume")
+    return perform(async () => {
+      await api("jobs/" + job.id + "/resume", { version: job.version });
+      await route();
+    });
   if (action === "dataset") {
     file.accept = "";
     file.dataset.kind = "dataset";
@@ -176,7 +198,7 @@ document.addEventListener("click", (e) => {
   }
   if (action === "pdf" || action === "import") {
     file.accept = action === "pdf" ? ".pdf" : ".json";
-    file.dataset.kind = action === "pdf" && $("#dsh")?.checked ? "dsh" : action;
+    file.dataset.kind = action;
     file.value = "";
     file.click();
     return;
@@ -191,30 +213,18 @@ document.addEventListener("click", (e) => {
     if (a === "answer") value = $("#reply").value;
     return perform(() => decide(a, value));
   }
-  if (action === "quartet" || action === "sample")
-    perform(() =>
-      create(action === "quartet" ? action : "sample/" + el.dataset.id),
-    );
+  if (action === "sample")
+    return perform(() => create("sample/" + el.dataset.id));
 });
 modal.addEventListener("submit", (e) => {
   e.preventDefault();
   const values = Object.fromEntries(new FormData(e.target));
-  perform(() =>
-    decide(
-      e.target.dataset.action,
-      values.metric ? values.metric + "/" + values.percent : values.value,
-    ),
-  );
+  perform(() => decide(e.target.dataset.action, values.value));
 });
 file.addEventListener("change", () => upload(file.files[0], file.dataset.kind));
 document.addEventListener("change", (e) => {
   if (e.target.name === "candidate" && $("#chosen")) {
     $("#chosen").innerHTML = selected(job, e.target.value);
-    if (job.source === "quartet") {
-      sessionStorage.setItem("series." + job.id, e.target.value);
-      $('[data-action="approve"]').innerHTML =
-        "确认并运行 " + esc(e.target.value) + icon("play");
-    }
   }
 });
 document.addEventListener("input", (e) => {
@@ -234,7 +244,7 @@ for (const ev of ["dragover", "dragleave", "drop"])
     if (ev === "drop") {
       if (e.dataTransfer.files.length !== 1)
         return notify("请每次选择一篇论文。");
-      upload(e.dataTransfer.files[0], $("#dsh")?.checked ? "dsh" : "pdf");
+      upload(e.dataTransfer.files[0], "pdf");
     }
   });
 window.addEventListener("hashchange", () => {

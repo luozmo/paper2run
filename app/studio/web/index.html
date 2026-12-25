@@ -8,6 +8,7 @@
     <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/base.css" />
     <link rel="stylesheet" href="/task.css" />
+    <link rel="stylesheet" href="/workspace.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
@@ -19,17 +20,13 @@
         >
         <nav aria-label="主导航">
           <a href="#/" data-route="home">工作台</a
-          ><a href="#/history" data-route="history">任务记录</a
-          ><a href="#/evaluation" data-route="evaluation">评测集</a>
+          ><a href="#/history" data-route="history">任务记录</a>
         </nav>
-        <button type="button" class="plain health" data-click="environment">
-          <span class="signal"></span>本地环境<svg
-            class="icon"
-            aria-hidden="true"
-          >
-            <use href="icons.svg#chevron-down" />
-          </svg>
-        </button>
+        <a class="plain health" data-route="settings" href="#/settings"
+          ><svg class="icon" aria-hidden="true">
+            <use href="icons.svg#sliders-horizontal" /></svg
+          >设置</a
+        >
       </div>
     </header>
     <main tabindex="-1" id="main" class="container"></main>

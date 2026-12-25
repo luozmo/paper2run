@@ -64,7 +64,7 @@ class Job:
     def snapshot(self, brief=False) -> dict:
         with self.gate:
             if brief:
-                return {
+                brief_state = {
                     key: self.state[key]
                     for key in (
                         "id",
@@ -77,6 +77,12 @@ class Job:
                         "created",
                     )
                 }
+                brief_state["experiment"] = (
+                    self.state.get("plan") or self.state.get("result") or {}
+                ).get("experiment_name", "")
+                brief_state["checkpoint"] = self.state.get("checkpoint")
+                brief_state["sample"] = self.state.get("sample")
+                return brief_state
             # Return detached data: the HTTP thread serializes after unlocking.
             return json.loads(json.dumps(self.state))
 
@@ -190,7 +196,7 @@ class Jobs:
                     job._save(
                         status="interrupted",
                         prompt=None,
-                        error="本地服务曾中断。已保留现有记录，请重新创建任务。",
+                        error="本地服务曾中断。已保留完成的步骤，继续时需要重新确认。",
                     )
                 self.jobs[state["id"]] = job
             except (OSError, ValueError, KeyError, AttributeError):
@@ -199,7 +205,18 @@ class Jobs:
     def list(self) -> list[dict]:
         with self.lock:
             rows = [j.snapshot(brief=True) for j in self.jobs.values()]
-        return sorted(rows, key=lambda row: row["created"], reverse=True)
+        return sorted(rows, key=lambda row: row["updated"], reverse=True)
+
+    def resume(self, job, version, target):
+        with self.lock, job.gate:
+            if job.state["version"] != version or not job.state.get("checkpoint"):
+                raise Conflict("进度已改变，请刷新后再试。")
+            if any(j.state["status"] in ACTIVE for j in self.jobs.values()):
+                raise Conflict("已有任务正在处理。请先保存或停止该任务。")
+            job._save(status="running", prompt=None, error="", needs_human=None)
+            threading.Thread(
+                target=job.run, args=(target,), daemon=True, name=job.directory.name
+            ).start()
 
     def start(self, source: str, title: str, target: Callable[[Job], None]) -> Job:
         with self.lock:

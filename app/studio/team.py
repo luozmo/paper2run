@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import os
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 from app import config
 from app.approval import HumanReviewCancelled
-from app.reproduction import ReproductionWorkflow
+from app.reproduction import (
+    EnvironmentPlan,
+    ExperimentSpec,
+    ReproductionPlan,
+    ReproductionWorkflow,
+)
 from scripts import run_paper as cli
 
 from .jobs import Job, public, save_json
 
 
 def capacity():
+    from .provision import model, windows
+
+    try:
+        model_path = model.agent_kwargs()["dsh_bin"]
+    except (model.SetupError, OSError):
+        model_path = config.DSH_BIN
     return {
-        "dsh": config.DSH_BIN.is_file(),
-        "docker": bool(shutil.which(config.DOCKER_BIN)),
+        "dsh": model_path.is_file(),
+        "docker": bool(shutil.which(config.DOCKER_BIN) or windows.docker_bin()),
         "git": bool(shutil.which(config.GIT_BIN)),
         "model": config.DSH_MODEL,
         "runner": "workspace"
@@ -34,15 +48,20 @@ def capacity():
     }
 
 
-def review(job: Job, agent, context, text: str):
+def review(job: Job, agent, context, text: str, *, draft=None):
     planning = job.workspace / "planning"
     planning.mkdir(exist_ok=True)
     previous, feedback = None, None
-    for revision in range(1, 5):
-        job.log("复现计划", f"正在生成第 {revision} 版计划")
+    for revision in range(job.state.get("revision", 1) if draft else 1, 5):
+        job.log(
+            "复现计划",
+            f"正在读取第 {revision} 版计划"
+            if draft
+            else f"正在生成第 {revision} 版计划",
+        )
         # The agent writes its own default choice eagerly. Keep that draft out of
         # the downloadable plan until the person actually chooses an experiment.
-        plan = agent.plan_reproduction(
+        plan = draft or agent.plan_reproduction(
             paper_report=context.report,
             paper_text=text,
             repository_path=context.repository_path,
@@ -51,6 +70,7 @@ def review(job: Job, agent, context, text: str):
             human_feedback=feedback,
             previous_plan=previous,
         )
+        draft = None
         job.check()
         selected = context.report.selected_repo_url or ""
         if plan.repository_url.lower().rstrip("/").removesuffix(
@@ -71,6 +91,7 @@ def review(job: Job, agent, context, text: str):
             options=ids or ["default"],
             plan=doc,
             revision=revision,
+            checkpoint="review",
         )
         if answer["action"] == "approve":
             if ids:
@@ -80,6 +101,7 @@ def review(job: Job, agent, context, text: str):
                 "复现计划",
                 f"已确认实验 {answer['value']} · {plan.experiment_name}",
                 plan=plan.model_dump(mode="json"),
+                checkpoint="environment",
             )
             return plan
         previous, feedback = plan, answer["value"]
@@ -144,46 +166,128 @@ class _Runner:
         return result
 
 
-def plan_and_run(job: Job, agent, context, text: str):
+def _load_execution(job, plan, tag):
+    """An execution checkpoint may reuse only the exact confirmed local inputs."""
+    try:
+        raw = (job.workspace / "planning" / "spec.json").read_bytes()
+        spec = ExperimentSpec.model_validate_json(raw)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "找不到有效的实验规格。请重新创建任务，未构建或运行。"
+        ) from exc
     if (
-        job.ask("复现计划", "继续调用模型生成复现计划？", ["plan", "finish"])["action"]
+        job.state.get("spec_digest") != hashlib.sha256(raw).hexdigest()
+        or job.state.get("plan") != plan.model_dump(mode="json")
+        or spec.experiment_name != plan.experiment_name
+        or spec.metric_targets != [plan.metric]
+        or spec.image_tag != tag
+    ):
+        raise ValueError(
+            "保存的实验规格与确认的计划不一致。请重新创建任务，未构建或运行。"
+        )
+    return spec
+
+
+def _docker_path(setup):
+    executable = setup.engine.docker_bin() if setup else None
+    if (
+        executable
+        and Path(executable).is_absolute()
+        and Path(executable).parent.is_dir()
+    ):
+        folder = str(Path(executable).parent)
+        if folder not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+    return executable or config.DOCKER_BIN
+
+
+def _require_image(executable, tag):
+    """Inspect a local tag only. Never pull or rebuild on a resumed run."""
+    try:
+        subprocess.run(
+            [str(executable), "image", "inspect", tag],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(
+            "未找到之前的本地镜像或 Docker 未就绪，未启动实验。请检查引擎和镜像，必要时新建任务并重新确认构建。"
+        ) from exc
+
+
+def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=None):
+    if (
+        resuming is None
+        and job.ask(
+            "复现计划", "生成复现计划会调用模型，可能产生费用。", ["plan", "finish"]
+        )["action"]
         == "finish"
     ):
         return
-    plan = review(job, agent, context, text)
-    if (
-        job.ask("环境计划", "继续调用模型生成环境配置？", ["environment", "finish"])[
-            "action"
-        ]
-        == "finish"
-    ):
-        return
+    if resuming in {"environment", "build", "execution"}:
+        try:
+            plan = ReproductionPlan.model_validate_json(
+                (job.workspace / "planning/reproduction_plan.json").read_bytes()
+            )
+        except (OSError, ValueError) as exc:
+            raise ValueError("已确认的计划丢失或无法读取，请重新创建任务。") from exc
+    else:
+        draft = (
+            ReproductionPlan.model_validate(job.state["plan"])
+            if resuming == "review"
+            else None
+        )
+        plan = review(job, agent, context, text, draft=draft)
     path = job.workspace / "environment"
-    job.log("环境计划", "正在生成环境与 Dockerfile")
-    env = agent.plan_environment(
-        reproduction_plan=plan,
-        repository_path=context.repository_path,
-        repository_inspection=context.report.repo_inspection,
-        output_dir=path,
-    )
+    tag = cli._build_image_tag(job.directory.name)
+    if resuming == "execution":
+        spec = _load_execution(job, plan, tag)
+        job.log("实验执行", "已读取保存的实验规格。等待重新确认，尚未启动实验。")
+        return _execute(job, agent, context, plan, tag, saved_spec=spec, setup=setup)
+    if resuming == "build":
+        env = EnvironmentPlan.model_validate_json(
+            (path / "environment_plan.json").read_bytes()
+        )
+    else:
+        if (
+            job.ask(
+                "环境计划",
+                "生成运行环境方案会调用模型，可能产生费用。",
+                ["environment", "finish"],
+            )["action"]
+            == "finish"
+        ):
+            return
+        job.log("环境计划", "正在准备实验环境方案")
+        env = agent.plan_environment(
+            reproduction_plan=plan,
+            repository_path=context.repository_path,
+            repository_inspection=context.report.repo_inspection,
+            output_dir=path,
+        )
+    job.update(checkpoint="build")
     doc = (path / "Dockerfile").read_text(encoding="utf-8")
     available = capacity()
-    if not available["docker"]:
+    if setup is not None:
+        if not setup.view(refresh=True)["system"]["ready"]:
+            job.log("等待准备", "环境方案已保存，请准备实验运行环境。", dockerfile=doc)
+            return
+        _docker_path(setup)
+    elif not available["docker"]:
         job.log(
             "环境计划", "配置已保存。当前未检测到 Docker，未构建镜像。", dockerfile=doc
         )
         return
     reply = job.ask(
         "环境计划",
-        "构建将拉取镜像并运行 Dockerfile，请先检查内容。",
+        "准备实验环境会下载镜像、执行构建并可能调用付费模型。请先确认来源和配置。",
         ["build", "finish"],
         dockerfile=doc,
     )
     if reply["action"] == "finish":
         return
-
-    def human(question):
-        return job.ask("人工确认", str(question), ["answer"])["value"]
 
     job.log("环境构建", "检查基础镜像")
     check = cli.preflight_base_image(
@@ -192,15 +296,12 @@ def plan_and_run(job: Job, agent, context, text: str):
         progress=lambda line: job.log("环境构建", line),
     )
 
-    def reason(prompt, workspace, session):
-        job.check()
-        return agent.run_agent_turn(prompt, workspace, session)
-
     repair = cli.EnvironmentRepairAgent(
-        reasoner=reason, human_responder=human, progress=job.log
+        reasoner=_reasoner(job, agent),
+        human_responder=_responder(job),
+        progress=job.log,
     )
     repair.build_tool = _checked_build(job, doc, repair.build_tool)
-    tag = cli._build_image_tag(job.directory.name)
     result = repair.run(
         environment_plan=env,
         environment_dir=path,
@@ -222,11 +323,32 @@ def plan_and_run(job: Job, agent, context, text: str):
     if result.status != "success":
         raise RuntimeError(f"环境构建未完成。{result.summary}")
     job.log("环境构建", "已构建镜像 " + tag)
+    _execute(job, agent, context, plan, tag, env=env, setup=setup)
+
+
+def _responder(job):
+    def human(question):
+        return job.ask("人工确认", str(question), ["answer"])["value"]
+
+    return human
+
+
+def _reasoner(job, agent):
+    def reason(prompt, workspace, session):
+        job.check()
+        return agent.run_agent_turn(prompt, workspace, session)
+
+    return reason
+
+
+def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup=None):
+    available = capacity()
+    human = _responder(job)
     args = (
         {
             "workspace": job.workspace,
             "repository_path": context.repository_path,
-            "reasoner": reason,
+            "reasoner": _reasoner(job, agent),
             "confirm": human,
         }
         if available["runner"]
@@ -249,23 +371,32 @@ def plan_and_run(job: Job, agent, context, text: str):
                 "复现计划",
                 f"已采用本次计划的相对容差 {plan.tolerance_relative * 100:.6g}%",
             )
-        workflow = ReproductionWorkflow(modules)
-        spec = workflow.build_experiment_spec(
-            reproduction_plan=plan,
-            repository_inspection=context.report.repo_inspection,
-            environment_plan=env,
-            image_tag=tag,
-            repository_path=context.repository_path,
-        )
-        if not spec:
-            raise RuntimeError("当前版本未提供实验规格。")
-        if hasattr(cli, "_review_command"):
-            cli._review_command(
-                spec, minimal=False, confirm=human, agent=agent, workspace=job.workspace
+        if saved_spec is not None:
+            spec = saved_spec
+        else:
+            spec = ReproductionWorkflow(modules).build_experiment_spec(
+                reproduction_plan=plan,
+                repository_inspection=context.report.repo_inspection,
+                environment_plan=env,
+                image_tag=tag,
+                repository_path=context.repository_path,
             )
-        save_json(
-            job.workspace / "planning" / "spec.json", spec.model_dump(mode="json")
-        )
+            if not spec:
+                raise RuntimeError("当前版本未提供实验规格。")
+            if hasattr(cli, "_review_command"):
+                cli._review_command(
+                    spec,
+                    minimal=False,
+                    confirm=human,
+                    agent=agent,
+                    workspace=job.workspace,
+                )
+            path = job.workspace / "planning" / "spec.json"
+            save_json(path, spec.model_dump(mode="json"))
+            job.update(
+                checkpoint="execution",
+                spec_digest=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
         pipeline = getattr(spec, "pipeline", None)
         details = {
             "command": spec.experiment_command,
@@ -280,14 +411,19 @@ def plan_and_run(job: Job, agent, context, text: str):
             "warnings": getattr(spec, "warnings", []),
             "runner": modules.runner is not None,
         }
-        question = "核对数据、冒烟测试和实验命令"
+        question = "确认后将准备数据、运行冒烟测试及实验命令。"
         if modules.runner is None:
             question = "当前版本未接入实验执行器，继续仅准备数据并记录阶段状态。"
         elif not spec.experiment_command:
             question = "没有可执行的实验命令，继续仅准备数据和运行冒烟测试。"
+        if modules.runner:
+            question += "失败诊断可能调用付费模型。请确认实验内容及费用。"
         decision = job.ask("实验执行", question, ["run", "finish"], execution=details)
         if decision["action"] == "finish":
             return
+        if saved_spec is not None and modules.runner:
+            job.log("实验执行", "核对本地镜像 " + tag)
+            _require_image(_docker_path(setup), tag)
         job.log("实验执行", f"已提交 {spec.experiment_name}")
         tracked = replace(
             modules,
@@ -303,7 +439,12 @@ def plan_and_run(job: Job, agent, context, text: str):
         save_json(folder / "result.json", output.model_dump(mode="json"))
         for stage in output.stages:
             job.log("阶段记录", f"{stage.stage} · {stage.status} · {stage.message}")
-        job.log("结果", "已收到工作流记录", result=output.model_dump(mode="json"))
+        job.log(
+            "结果",
+            "已收到工作流记录",
+            result=output.model_dump(mode="json"),
+            checkpoint=None,
+        )
     finally:
         if hasattr(modules.dataset, "close"):
             modules.dataset.close()

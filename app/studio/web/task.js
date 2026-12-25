@@ -5,7 +5,6 @@ import {
   external,
   num,
   percent,
-  plot,
   when,
   sourceName,
   status,
@@ -108,10 +107,9 @@ function sidebar(j) {
     )
     .join("");
   return `<aside>
- ${j.url ? `<div class="aside-info"><b>F. J. Anscombe · 1973</b>${external(j.url, "原文第 19 页")}</div>` : ""}
  ${j.has_cover ? `<div class="aside-info"><img src="/api/jobs/${j.id}/files/cover" alt="论文首页"><b>PDF · ${j.pages} 页</b></div>` : ""}
- ${detail("任务进度", `<ol class="events">${journal}</ol>`, active(j))}
- ${detail("文件下载", files.map((f) => `<a class="file" href="/api/jobs/${j.id}/files/${esc(f)}" download>${esc(fileLabel[f] || f.replace("revision-", "计划版本 "))} ${icon("download")}</a>`).join(""), !active(j))}
+ ${detail("任务进度", `<ol class="events">${journal}</ol>`, j.status === "running")}
+ ${detail("文件下载", files.map((f) => `<a class="file" href="/api/jobs/${j.id}/files/${esc(f)}" download>${esc(fileLabel[f] || f.replace("revision-", "计划版本 "))} ${icon("download")}</a>`).join(""), false)}
  </aside>`;
 }
 function repos(j) {
@@ -125,7 +123,7 @@ function repos(j) {
            (item, i) => `<label class="option">
  <input name="candidate" type="radio" value="${esc(item.url)}" ${i ? "" : "checked"}>
  <span class="repo"><strong>${esc(item.url.replace("https://github.com/", ""))}</strong><small>${j.cached?.[item.url] ? "本地静态快照 · " + esc(j.cached[item.url].slice(0, 8)) : "联网获取 · GitHub"}</small>
- <small>${esc({ official: "官方仓库", likely_official: "可能为官方仓库", third_party: "第三方仓库", unknown: "来源待核实" }[item.official_status])} · ${esc(item.notes || "来源待核对")}</small>
+ <small>${item.notes === "手动指定，未核实来源" ? "手动指定" : item.evidence?.some((e) => e.kind === "paper") ? "论文中提供了这个链接，请核对仓库用途。" : "搜索候选，请核对作者和项目介绍。"}</small>
  ${item.evidence?.[0]?.quote ? `<span class="quote">${esc(item.evidence[0].quote)}</span>` : ""}</span>
  ${external(item.url, "查看")}</label>`,
          )
@@ -142,12 +140,11 @@ export function selected(j, id) {
   const c = p.experiment_candidates?.find((c) => c.candidate_id === id) || p;
   const mode =
     c.dataset_plan ?? (c.dataset === p.dataset ? p.dataset_plan : null);
-  const local = j.source === "quartet";
-  const data = local
-    ? "原表数据已内置"
-    : { local: "本地文件", download: "联网下载", repository: "随仓库提供" }[
-        mode?.mode
-      ];
+  const data = {
+    local: "本地文件",
+    download: "联网下载",
+    repository: "随仓库提供",
+  }[mode?.mode];
   const evidence = c.metric.evidence
     .map((e) => [e.locator, e.quote].filter(Boolean).join(" · "))
     .join("\n");
@@ -162,8 +159,7 @@ export function selected(j, id) {
    ["相对容差", percent(p.tolerance_relative)],
    ["来源位置", evidence],
  ])}</div>
- ${local ? `<figure>${plot(j.series[id], null, true)}<figcaption>${esc(c.recommendation_reason)}</figcaption></figure>` : ""}</div>
- ${!local ? note(c.recommendation_reason || p.selection_reason) : ""}
+ </div>${note(c.recommendation_reason || p.selection_reason)}
  ${note([...(c.risks || []), ...(p.requires_human_approval || [])].join(" "), "warn")}`;
 }
 function plans(j) {
@@ -171,46 +167,39 @@ function plans(j) {
   const list = p.experiment_candidates?.length
     ? p.experiment_candidates
     : [{ ...p, candidate_id: "default" }];
-  const local = j.source === "quartet";
-  const previous = local
-    ? sessionStorage.getItem("series." + j.id)
-    : p.selected_experiment_id;
+  const previous = p.selected_experiment_id;
   const checked =
     list.find((c) => c.candidate_id === previous)?.candidate_id ||
     list[0].candidate_id;
   const editable = j.prompt.actions.includes("revise");
-  return `<div class="spread"><h2>选择实验</h2>${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}${local ? "调整指标与容差" : "修改计划"}</button>` : ""}</div>
- <div class="choices ${local ? "four" : ""}">${list
+  return `<div class="spread"><h2>选择实验</h2>${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
+ <div class="choices">${list
    .map(
      (c, i) => `<label class="option">
  <input type="radio" name="candidate" value="${esc(c.candidate_id)}" ${c.candidate_id === checked ? "checked" : ""}>
- <span><strong>${local ? c.candidate_id + " · " : ""}${esc(c.experiment_name)}</strong>
- ${local ? plot(j.series[c.candidate_id]) : `<small>${esc([c.dataset, targetText(c.metric)].filter(Boolean).join(" · "))}</small>`}</span></label>`,
+ <span><strong>${esc(c.experiment_name)}</strong>
+ ${`<small>${esc([c.dataset, targetText(c.metric)].filter(Boolean).join(" · "))}</small>`}</span></label>`,
    )
    .join("")}</div>
  <div id="chosen">${selected(j, checked)}</div>
- ${
-   !local
-     ? detail(
-         "计划与判据",
-         facts([
-           ["容差依据", p.tolerance_reason],
-           ["成功条件", p.success_definition],
-           ["步骤", p.steps.map((s) => s.goal).join("\n")],
-         ]),
-       )
-     : ""
- }
- <div class="actions confirm">${btn("approve", local ? "确认并运行 " + checked : j.source === "import" ? "保存所选计划" : "确认实验", "primary", local ? "play" : "check")}
- <span class="muted">${local ? "本地 CPU · 无需下载数据" : j.source === "import" ? "仅保存，不执行" : "确认后仍可在构建前停止"}</span></div>`;
+ ${detail(
+   "计划与判据",
+   facts([
+     ["容差依据", p.tolerance_reason],
+     ["成功条件", p.success_definition],
+     ["步骤", p.steps.map((s) => s.goal).join("\n")],
+   ]),
+ )}
+ <div class="actions confirm">${btn("approve", j.source === "import" ? "保存所选计划" : "确认实验", "primary", "check")}
+ <span class="muted">${j.source === "import" ? "仅保存，不执行" : "确认后仍可在构建前停止"}</span></div>`;
 }
 function review(j) {
   const p = j.prompt;
   if (p.actions.includes("manual")) return repos(j);
   if (p.actions.includes("approve")) return plans(j);
-  const ex = j.execution;
+  const ex = p.actions.includes("run") ? j.execution : null;
   return `<h2>${esc(j.stage)}</h2><p class="question">${esc(p.text)}</p>
- ${j.dockerfile && !ex ? raw(j.dockerfile) : ""}
+ ${p.actions.includes("build") ? detail("构建内容", raw(j.dockerfile), true) : ""}
  ${
    ex
      ? facts([
@@ -227,7 +216,7 @@ function review(j) {
              : null,
          ],
          ["所需文件", ex.dataset?.expected_files?.join("、")],
-         ["冒烟测试", ex.smoke?.join("\n")],
+         ["启动检查", ex.smoke?.join("\n")],
          ["前处理", ex.before?.map((cmd) => cmd.join(" ")).join("\n")],
          ["命令", ex.command?.join(" ") || "未选定"],
          ["后处理", ex.after?.map((cmd) => cmd.join(" ")).join("\n")],
@@ -254,7 +243,7 @@ function review(j) {
  ${p.actions.includes("answer") ? `<textarea id="reply" aria-label="回答" maxlength="3000" rows="4" placeholder="输入回答"></textarea>` : ""}
  <div class="actions">${p.actions.map((a) => btn(a, a === "run" && !ex?.runner ? "仅准备数据" : labels[a], a === "finish" ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
 }
-function metrics(r, local, imported) {
+function metrics(r, imported) {
   const comparisons = r.verdict?.comparisons ?? [];
   const records = comparisons.length
     ? comparisons
@@ -263,9 +252,9 @@ function metrics(r, local, imported) {
     .map((row) => {
       const o = row.observation,
         t = row.target;
-      const questionable = !local && /(train|训练)/i.test(o?.raw_text ?? "");
+      const questionable = /(train|训练)/i.test(o?.raw_text ?? "");
       return `<div class="values">
- <div class="spread"><h3>${esc(t?.name || o?.name)}</h3><b>${compareStatus[row.status] || "未判定"}</b></div>
+ <div class="spread"><h3>${esc(t?.name || o?.name)}</h3><b>${questionable ? "待核实" : compareStatus[row.status] || "未判定"}</b></div>
  <div class="numbers">${[
    ["论文目标", t?.paper_value_text ?? "未提供"],
    [imported ? "导入实测值" : "本地实测", o ? num(o.value) : "未提取"],
@@ -277,33 +266,39 @@ function metrics(r, local, imported) {
    )
    .join("")}</div>
  ${note(row.reason)}${questionable ? note("原始记录包含训练标记，可能取错数据划分。请先核对测试集结果。", "warn") : ""}
- ${
-   !local
-     ? facts([
-         [
-           "目标数值",
-           t ? [num(t.paper_value), t.unit].filter(Boolean).join(" ") : null,
-         ],
-         ["论文依据", t?.evidence?.map((e) => e.locator).join(" · ")],
-         ["原始记录", o?.raw_text],
-         ["实测来源", o?.source?.locator],
-         ["单位", o?.unit],
-       ])
-     : ""
- }</div>`;
+ ${facts([
+   [
+     "目标数值",
+     t ? [num(t.paper_value), t.unit].filter(Boolean).join(" ") : null,
+   ],
+   ["论文依据", t?.evidence?.map((e) => e.locator).join(" · ")],
+   ["原始记录", o?.raw_text],
+   ["实测来源", o?.source?.locator],
+   ["单位", o?.unit],
+ ])}</div>`;
     })
     .join("");
 }
 function results(j) {
   const r = j.result,
-    local = j.source === "quartet",
     run = r.experiment_run,
     v = r.verdict;
   const inconclusive =
     run?.status === "success" ? "实验已运行，尚无复现结论" : "尚无复现结论";
   const failure = r.stages.find((s) => s.status === "failed");
-  const heading =
-    r.status === "failed" || failure
+  const uncertain =
+    v &&
+    (run?.status !== "success" ||
+      !v.comparisons?.length ||
+      v.comparisons.some(
+        (c) =>
+          !c.observation ||
+          /(train|训练)/i.test(c.observation.raw_text) ||
+          (c.target?.unit || "") !== (c.observation.unit || ""),
+      ));
+  const heading = uncertain
+    ? "暂时无法判断" + (failure ? "，" + stageName[failure.stage] + "失败" : "")
+    : r.status === "failed" || failure
       ? (v ? metricTitle[v.status] + "，" : "") +
         (stageName[failure?.stage] || "流程") +
         "失败"
@@ -314,32 +309,29 @@ function results(j) {
     .filter((s) => s.status === "not_configured")
     .map((s) => stageName[s.stage])
     .join("、");
-  return `<div class="outcome"><div class="row"><h2>${heading}</h2>${local ? `<small>${j.verified_by_team ? "本地计算 · 团队判定已核对" : "本地基准核对"}</small>` : ""}</div>
+  return `<div class="outcome"><div class="row"><h2>${heading}</h2>
  <p>${j.plan?.selected_experiment_id ? esc(j.plan.selected_experiment_id) + " · " : ""}${esc(r.experiment_name)} · ${run ? stageStatus[run.status] : "未记录实验运行"}${run?.exit_code != null ? ` · 退出码 ${run.exit_code}` : ""}${j.plan ? ` · 容差 ${percent(j.plan.tolerance_relative)}` : ""}</p>
  ${note(run?.error_summary, "warn")}${note(j.needs_human, "warn")}${note(missing ? "模块未接入：" + missing : "", "warn")}
- ${note(r.warnings?.join(" "), "warn")}${!local ? note(v?.summary) : ""}
+ ${note(r.warnings?.join(" "), "warn")}${v ? detail("后台原始判定", note(v.summary)) : ""}
  </div>
- ${
-   local
-     ? `<div class="chart-row"><figure>${plot(j.series[j.plan.selected_experiment_id], j.fit, true)}<figcaption>${esc(j.plan.dataset)} · y = ${num(j.fit["截距"])} + ${num(j.fit["回归斜率"])}x</figcaption></figure>
- ${facts(Object.entries(j.fit).map(([k, v]) => [k, num(v)]))}</div>`
-     : ""
- }
- ${metrics(r, local, j.source === "import")}
+ ${metrics(r, j.source === "import")}
  ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`).join(""), !v || !!failure)}
- ${local ? `<div class="actions"><button class="primary" data-click="quartet">${icon("repeat-2")}再选一组</button></div>` : ""}`;
+ `;
 }
 function report(j) {
   const i = j.inspection;
-  return `<h2>${j.analysis ? "分析报告已生成" : j.plan ? "计划已保存" : "本轮处理已结束"}</h2>
- ${j.repository ? external(j.repository, j.repository) : ""}${j.commit ? note("本地静态快照 · " + j.commit) : ""}
+  return `<h2>${j.plan ? "复现计划已保存" : j.analysis ? "分析报告已生成" : "本轮处理已结束"}</h2>
+ ${j.repository ? external(j.repository, j.repository) : ""}${j.commit ? detail("仓库版本", raw(j.commit)) : ""}
  ${
    i
-     ? facts([
-         ["依赖项", i.dependencies],
-         ["入口文件", i.entries.join("\n")],
-         ["提示", i.warnings.join("\n")],
-       ])
+     ? detail(
+         "仓库检查详情",
+         facts([
+           ["依赖项", i.dependencies],
+           ["入口文件", i.entries.join("\n")],
+           ["提示", i.warnings.join("\n")],
+         ]),
+       )
      : ""
  }
  ${
@@ -365,7 +357,51 @@ function report(j) {
  }
  `;
 }
-export function jobPage(j) {
+function pipeline(j) {
+  const steps = ["论文分析", "复现计划", "环境准备", "实验运行", "结果对比"];
+  const i = j.result
+    ? 4
+    : /执行|数据准备|冒烟/.test(j.stage)
+      ? 3
+      : /环境/.test(j.stage) || j.checkpoint === "build"
+        ? 2
+        : j.plan || j.stage === "复现计划"
+          ? 1
+          : 0;
+  return `<ol class="pipeline">${steps.map((s, n) => `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}><b>${n + 1}</b>${s}</li>`).join("")}</ol>`;
+}
+function nextStep(j, setup) {
+  if (active(j) || !j.checkpoint || j.result) return "";
+  const key = j.checkpoint;
+  const label = {
+    example: "重新获取论文",
+    paper: "重新选择仓库",
+    analysis: "生成复现计划",
+    environment: "准备实验环境",
+    review: "继续确认计划",
+    build: "核对构建内容",
+    execution: "核对实验并继续",
+  }[key];
+  const required =
+    setup &&
+    (!setup.model.ready
+      ? "需要连接模型服务"
+      : ["build", "execution"].includes(key) && !setup.system.ready
+        ? setup.system.message
+        : "");
+  const ref =
+    j.reference && !j.plan
+      ? `<h3>示例实验 · ${esc(j.reference.experiment)}</h3>${facts([
+          ["数据集", j.reference.dataset],
+          ["论文目标", j.reference.metric + " · " + j.reference.target],
+          ["原文位置", j.reference.source],
+        ])}<small>以上为预先整理的论文信息，尚未执行实验。</small>`
+      : "";
+  return `<section class="setup-inline">${ref}
+ <div class="actions">${required ? `<a class="primary" href="#/settings/${j.id}">${icon("sliders-horizontal")}准备${!setup.model.ready ? "模型服务" : "运行环境"}</a><span class="muted">${label} · ${esc(required)}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
+ <a class="link" href="#/">稍后继续</a></div></section>`;
+}
+export function jobPage(j, setup) {
   let body;
   if (j.status === "waiting") body = review(j);
   else if (active(j))
@@ -374,10 +410,10 @@ export function jobPage(j) {
     body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
   else body = j.result ? results(j) : report(j);
   return `<a href="#/" class="crumb">${icon("arrow-left")}工作台</a>
- <div class="spread heading"><div class="row">${status(j)}<span>${sourceName[j.source]}</span><span>${esc(j.stage)}</span>${j.revision ? `<span>第 ${j.revision} 版</span>` : ""}</div>
+ <div class="spread heading"><div class="row">${status(j)}<span>${j.sample ? "示例论文" : sourceName[j.source]}</span><span>${esc(j.stage)}</span>${j.revision ? `<span>第 ${j.revision} 版</span>` : ""}</div>
  ${["waiting", "running"].includes(j.status) ? `<button data-click="stop" class="danger">${icon("circle-stop")}停止任务</button>` : ""}</div>
  <h1 class="job-title">${esc(j.title)}</h1>
- <div class="job"><section class="work">${body}
- ${!active(j) && !j.result && (j.files.includes("paper") || j.files.includes("original") || j.source === "quartet") ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
+ ${pipeline(j)}<div class="job"><section class="work">${j.status === "finished" ? nextStep(j, setup) : ""}${body}${j.status !== "finished" ? nextStep(j, setup) : ""}
+ ${!active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
  </section>${sidebar(j)}</div>`;
 }

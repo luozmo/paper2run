@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,8 +16,10 @@ from pydantic import ValidationError
 
 from app.config import ARTIFACTS_DIR
 
-from . import papers, quartet, team
+from . import papers, team
+from .evaluation.cases import CASES
 from .jobs import Conflict, Jobs, public
+from .provision.manager import Setup
 
 WEB = Path(__file__).parent / "web"
 MAX_PDF = 32 * 1024 * 1024
@@ -123,11 +126,34 @@ class Studio(ThreadingHTTPServer):
         evaluation=ARTIFACTS_DIR / "evaluation",
     ):
         super().__init__(("127.0.0.1", port), Handler)
+        root.mkdir(parents=True, exist_ok=True)
+        self._lease = (root / ".studio.lock").open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._lease.seek(0)
+                msvcrt.locking(self._lease.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.server_close()
+            raise RuntimeError(
+                "此目录的工作台已经在运行。请使用原窗口，或先关闭原服务。"
+            ) from None
         self.jobs = Jobs(root)
         self.evaluation = evaluation
+        self.setup = Setup(self.jobs.root)
         self.authorities = {
             f"{host}:{self.server_port}" for host in ("127.0.0.1", "localhost")
         }
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "_lease"):
+            self._lease.close()
 
     def benchmark(self):
         path = self.evaluation / "summary.json"
@@ -197,10 +223,21 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/home":
                 return self.respond(
                     {
-                        "jobs": jobs.list(),
+                        "jobs": [j for j in jobs.list() if j["source"] != "quartet"],
                         "capacity": team.capacity(),
-                        "series": quartet.series_data(),
-                        "benchmark": self.server.benchmark(),
+                        "samples": [
+                            {
+                                "id": c.id,
+                                "title": c.title,
+                                "experiment": c.experiment,
+                                "available": c.pdf(self.server.evaluation).is_file(),
+                                "repo_cached": c.archive(
+                                    self.server.evaluation
+                                ).is_file(),
+                            }
+                            for c in CASES
+                            if c.id in ("ndp", "bert")
+                        ],
                     }
                 )
             if re.fullmatch(
@@ -213,6 +250,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return self.send_bytes(
                     file.read_bytes(), "application/json", filename="check.json"
+                )
+            if path in {"/api/setup", "/api/setup/check"}:
+                return self.respond(
+                    self.server.setup.view(refresh=path.endswith("check"))
                 )
             if path == "/api/evaluation":
                 return self.respond(self.server.benchmark())
@@ -271,8 +312,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         jobs = self.server.jobs
-        if path == "/api/jobs/quartet":
-            job = jobs.start("quartet", quartet.TITLE, quartet.start)
+        if path in {"/api/setup/prepare", "/api/setup/confirm"}:
+            request = json.loads(self.body(4096))
+            if not isinstance(request, dict):
+                raise ValueError("请求无效。")
+            if path.endswith("prepare"):
+                return self.respond(self.server.setup.prepare(request.get("action")))
+            return self.respond(
+                self.server.setup.confirm(request.get("action"), request.get("ticket"))
+            )
         elif path in {"/api/jobs/pdf", "/api/jobs/dsh"}:
             dsh = path.endswith("dsh")
             if dsh and not team.capacity()["dsh"]:
@@ -298,23 +346,32 @@ class Handler(BaseHTTPRequestHandler):
             key = path.rsplit("/", 1)[1]
             if not re.fullmatch("[a-z0-9_-]+", key):
                 raise KeyError()
-            file = self.server.evaluation / "papers" / (key + ".pdf")
-            if not file.is_file() or file.stat().st_size > MAX_PDF:
+            case = next((c for c in CASES if c.id == key), None)
+            if not case:
                 raise KeyError()
             root = self.server.evaluation
             job = jobs.start(
                 "pdf",
-                "读取论文",
-                lambda j: papers.analyze(j, file.read_bytes(), evaluation=root),
+                case.title,
+                lambda j: papers.example(j, case, root),
             )
         else:
             match = re.fullmatch(
-                r"/api/jobs/([0-9a-f]{16})/(stop|decide|restart)", path
+                r"/api/jobs/([0-9a-f]{16})/(stop|decide|restart|resume)", path
             )
             if not match:
                 raise KeyError()
             job = jobs.jobs[match[1]]
-            if match[2] == "restart":
+            if match[2] == "resume":
+                request = json.loads(self.body(1024))
+                if not isinstance(request, dict):
+                    raise ValueError("请求无效。")
+                root = self.server.evaluation
+                setup = self.server.setup
+                jobs.resume(
+                    job, request.get("version"), lambda j: papers.resume(j, root, setup)
+                )
+            elif match[2] == "restart":
                 source = job.state["source"]
                 root = self.server.evaluation
                 if source in {"pdf", "dsh"}:
@@ -337,17 +394,11 @@ class Handler(BaseHTTPRequestHandler):
                         lambda j: import_record(j, original.read_bytes()),
                     )
                 else:
-                    job = jobs.start("quartet", quartet.TITLE, quartet.start)
+                    raise KeyError()
             elif match[2] == "decide":
                 decision = json.loads(self.body(64 * 1024))
                 if not isinstance(decision, dict):
                     raise ValueError("提交内容无效。")
-                if (
-                    job.state["source"] == "quartet"
-                    and decision.get("action") == "revise"
-                ):
-                    metric, percent = str(decision.get("value", "")).split("/")
-                    quartet.plan_for(metric, float(percent) / 100)
                 job.decide(decision)
             else:
                 job.stop()

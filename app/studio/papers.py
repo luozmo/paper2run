@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import ExitStack
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pymupdf
 
 from app.models import PaperMetadata, PaperReport, RepoCandidate
@@ -28,8 +30,9 @@ from app.reporting import PaperReportRenderer
 from scripts import run_paper
 
 from .evaluation.cases import CASES, ROOT
-from .evaluation.materials import snapshot
+from .evaluation.materials import sha256
 from .jobs import Job, save_json
+from .sources import archive_source, fetch, materialize
 
 
 class PaperLinks:
@@ -135,7 +138,23 @@ class ReviewedDiscovery:
         return self.service.acquire(repo_url=repo_url)
 
 
-def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
+def example(job, case, root):
+    path = case.pdf(root)
+    job.log("论文", "准备示例论文", sample=case.id, checkpoint="example")
+    if not path.is_file() or sha256(path) != case.pdf_hash:
+        job.log("论文", "正在从 arXiv 下载公开论文")
+        try:
+            fetch(case.paper_url, path, limit=32 * 1024 * 1024, expected=case.pdf_hash)
+        except httpx.HTTPError as exc:
+            raise ValueError(
+                "示例下载中断。请恢复网络后重试，也可以上传自己的 PDF。"
+            ) from exc
+    if sha256(path) != case.pdf_hash:
+        raise ValueError("示例论文版本不符，请核对本地资料。")
+    analyze(job, path.read_bytes(), evaluation=root)
+
+
+def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=None):
     path = job.directory / "paper.pdf"
     path.write_bytes(content)
     job.log("论文", "正在本地读取 PDF")
@@ -151,19 +170,35 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
         pages=doc.page_count,
         excerpt=text[:900],
         has_cover=True,
+        checkpoint="paper",
     )
     agent = None
-    if dsh:
+    if restore:
+        paper = paper.model_copy(update={"title": restore["title"]})
+    if dsh and not restore:
         job.ask(
             "论文",
             "将论文内容发送给已配置的 DSH 模型，可能产生费用。是否继续？",
             ["send"],
         )
-        agent = run_paper.PaperAnalysisAgent(job_root=job.directory.parent)
+        from .provision import model
+
+        agent = run_paper.PaperAnalysisAgent(
+            job_root=job.directory.parent, **model.agent_kwargs()
+        )
         job.log("论文", "正在通过 DSH 提取论文信息")
         analyzed = agent.analyze_pdf_with_context(path, job_id=job.directory.name)
         report = analyzed.report.model_copy(update={"selected_repo_url": None})
         paper = report.paper
+    elif dsh and restore:
+        from .provision import model
+
+        agent = run_paper.PaperAnalysisAgent(
+            job_root=job.directory.parent, **model.agent_kwargs()
+        )
+        report = PaperReport.model_validate_json(
+            (job.workspace / "result.json").read_bytes()
+        ).model_copy(update={"paper": paper})
     else:
         report = PaperReport(
             paper=paper,
@@ -172,6 +207,14 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
     discovery = GitHubRepoDiscovery(repository_root=job.directory / "repositories")
     options = offline_candidates(paper, text)
     automatic = list(options)
+    if restore and "candidates" in restore:
+        options = [RepoCandidate.model_validate(c) for c in restore["candidates"]]
+        ranking = job.workspace / "discovery.json"
+        if ranking.is_file():
+            automatic = [
+                RepoCandidate.model_validate(c)
+                for c in json.loads(ranking.read_text(encoding="utf-8"))
+            ]
 
     def save_ranking():
         save_json(
@@ -184,7 +227,8 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
     pinned = {
         c.repo_url.lower(): c
         for c in CASES
-        if not dsh and c.archive(evaluation).is_file()
+        if not dsh
+        and (c.archive(evaluation).is_file() or c.id == job.state.get("sample"))
     }
     while True:
         actions = (
@@ -202,6 +246,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
                 o.url: pinned[o.url.lower()].commit
                 for o in options
                 if o.url.lower() in pinned
+                and pinned[o.url.lower()].archive(evaluation).is_file()
             },
             candidates=[o.model_dump(mode="json") for o in options],
         )
@@ -253,23 +298,36 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
     job.log("仓库获取", f"已确认 {selected}", repository=selected)
     # The approved URL and the untouched discovery ranking serve different purposes.
     report = report.model_copy(update={"selected_repo_url": selected})
-    with ExitStack() as stack:
-        service = ReviewedDiscovery(discovery, automatic)
-        if (case := pinned.get(selected.lower())) is not None:
-            from .evaluation.benchmark import PinnedSource
+    service = ReviewedDiscovery(discovery, automatic)
+    from .evaluation.benchmark import PinnedSource
 
-            job.log("仓库获取", f"使用本地静态快照 {case.commit}", commit=case.commit)
-            folder = stack.enter_context(snapshot(case, evaluation))
-            service = PinnedSource(automatic, selected, folder)
-        pipeline = Paper2RunPipeline(
-            discovery=service,
-            inspector=RepositoryInspector(),
-            renderer=PaperReportRenderer(),
-            progress=job.log,
+    if (case := pinned.get(selected.lower())) is not None:
+        if not case.archive(evaluation).is_file():
+            job.log("仓库获取", "正在获取作者的公开仓库")
+            try:
+                fetch(
+                    f"https://codeload.github.com/{case.repository}/zip/{case.commit}",
+                    case.archive(evaluation),
+                )
+            except httpx.HTTPError as exc:
+                raise ValueError("未能下载仓库，请检查网络或更换候选。") from exc
+        job.log("仓库获取", f"已固定仓库版本 {case.commit[:8]}", commit=case.commit)
+        folder = materialize(job.directory / "repositories", case, evaluation)
+        service = PinnedSource(automatic, selected, folder)
+    elif not shutil.which("git") and not dsh:
+        folder = archive_source(
+            job.directory / "repositories", selected, progress=job.log
         )
-        context = pipeline.run_with_context(
-            paper=report, paper_text=text, output_dir=job.workspace / "report"
-        )
+        service = PinnedSource(automatic, selected, folder)
+    pipeline = Paper2RunPipeline(
+        discovery=service,
+        inspector=RepositoryInspector(),
+        renderer=PaperReportRenderer(),
+        progress=job.log,
+    )
+    context = pipeline.run_with_context(
+        paper=report, paper_text=text, output_dir=job.workspace / "report"
+    )
     report = context.report
     save_json(job.workspace / "result.json", report.model_dump(mode="json"))
     info = report.repo_inspection
@@ -277,6 +335,23 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
         "分析报告",
         "已完成仓库检查",
         analysis=True,
+        checkpoint="analysis",
+        folder=context.repository_path.name,
+        reference=next(
+            (
+                {
+                    "experiment": c.experiment,
+                    "dataset": c.dataset,
+                    "metric": c.metric,
+                    "target": c.target,
+                    "source": c.locator,
+                }
+                for c in CASES
+                if c.id == job.state.get("sample")
+                and c.repo_url.lower() == selected.lower()
+            ),
+            None,
+        ),
         inspection={
             "dependencies": len(info.dependencies),
             "entries": [e.path for e in info.entry_points][:20],
@@ -288,6 +363,87 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT):
         from .team import plan_and_run
 
         plan_and_run(job, agent, context, text)
+
+
+def resume(job, root, setup):
+    """Recover only server-produced checkpoints, never commands from imported files."""
+    from . import team
+    from .provision import model
+
+    state = job.snapshot()
+    phase = state["checkpoint"]
+    if phase == "example":
+        return example(job, next(c for c in CASES if c.id == state["sample"]), root)
+    pdf = job.directory / "paper.pdf"
+    if phase == "paper":
+        return analyze(
+            job,
+            pdf.read_bytes(),
+            evaluation=root,
+            restore=state,
+            dsh=state["source"] == "dsh" and (job.workspace / "result.json").exists(),
+        )
+    if phase not in {
+        "analysis",
+        "review",
+        "environment",
+        "build",
+        "execution",
+    } or state["source"] not in {"pdf", "dsh"}:
+        raise ValueError("无法继续这份记录。")
+    repo = job.directory / "repositories" / state["folder"]
+    if (
+        not repo.is_dir()
+        or repo.resolve().parent != (job.directory / "repositories").resolve()
+    ):
+        raise ValueError("之前的仓库已不在任务目录，请重新获取。")
+    settings = setup.view(refresh=True)
+    if not settings["model"]["ready"]:
+        job.log("等待准备", "生成计划需要模型服务，已保存当前步骤。")
+        return
+    if phase in {"build", "execution"} and not settings["system"]["ready"]:
+        job.log("等待准备", "实验运行条件尚未就绪，已保存环境方案。")
+        return
+    agent = run_paper.PaperAnalysisAgent(
+        job_root=job.directory.parent, **model.agent_kwargs()
+    )
+    local = PaperReport.model_validate_json(
+        (job.workspace / "result.json").read_bytes()
+    )
+    file = job.workspace / "reviewed.json"
+    if phase == "analysis":
+        label = (
+            "复用已提取的论文信息，调用模型生成复现计划，可能产生费用。"
+            if file.is_file()
+            else "将论文内容和仓库信息交给已配置的模型生成复现计划，可能产生费用。"
+        )
+        choice = job.ask("复现计划", label, ["plan", "finish"])
+        if choice["action"] == "finish":
+            return
+    if phase == "analysis" and not file.is_file():
+        job.log("复现计划", "正在提取论文实验信息")
+        try:
+            parsed = agent.analyze_pdf_with_context(pdf, job_id=job.directory.name)
+        finally:
+            save_json(job.workspace / "result.json", local.model_dump(mode="json"))
+        reviewed = parsed.report.model_copy(
+            update={
+                "selected_repo_url": local.selected_repo_url,
+                "repo_inspection": local.repo_inspection,
+                "repo_candidates": local.repo_candidates,
+            }
+        )
+        comparison = RepositoryInspector().compare(
+            paper=reviewed, repository=local.repo_inspection
+        )
+        reviewed = reviewed.model_copy(update={"experiment_comparison": comparison})
+        save_json(file, reviewed.model_dump(mode="json"))
+    report = (
+        PaperReport.model_validate_json(file.read_bytes()) if file.is_file() else local
+    )
+    context = SimpleNamespace(report=report, repository_path=repo)
+    text = "\n\n".join(page.text for page in load_pdf(pdf).pages)
+    team.plan_and_run(job, agent, context, text, resuming=phase, setup=setup)
 
 
 def compatible_result(raw):

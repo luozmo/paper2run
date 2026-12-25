@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -111,11 +112,12 @@ def check(server, directory):
 
         def upload(payload, kind="json"):
             with page.expect_file_chooser() as fc:
-                click("导入记录" if kind == "json" else "选择文件")
+                click("导入记录" if kind == "json" else "上传论文")
             fc.value.set_files(payload)
 
         def record(data):
-            home()
+            page.goto(root + "#/history")
+            page.locator("#records").wait_for()
             upload(
                 {
                     "name": "record.json",
@@ -134,43 +136,23 @@ def check(server, directory):
 
         home()
         shot("home", True)
-        click("本地环境")
-        expect(page.locator("dialog")).to_contain_text("DSH")
-        page.keyboard.press("Escape")
-        click("选择实验")
-        page.locator("input[value=B]").check()
-        page.reload()
-        expect(page.locator("input[value=B]")).to_be_checked()
-        expect(page.locator("#chosen")).to_contain_text("第 2 组")
-        shot("plan", True)
-        submit()
-        expect(page.locator(".outcome")).to_contain_text("达到论文目标")
-        expect(page.locator(".numbers")).to_contain_text("0%")
-        shot("result", True)
-        with page.expect_download() as dl:
-            page.locator('[href$="/files/plan"]').click()
-        assert (
-            json.loads(dl.value.path().read_text("utf-8"))["selected_experiment_id"]
-            == "B"
-        )
-        checks.append("B 组选择、刷新、实算、导出和本地环境")
-        click("再选一组")
-        page.locator("input[value=D]").check()
-        click("调整指标与容差")
-        page.locator("dialog select").select_option("r2")
-        page.locator("dialog input").fill("0.001")
-        click("更新计划")
-        expect(page.locator(".heading")).to_contain_text("第 2 版")
-        expect(page.locator("input[value=D]")).to_be_checked()
-        expect(page.locator("#chosen")).to_contain_text("第 4 组")
-        submit()
-        expect(page.locator(".outcome")).to_contain_text("未达到论文目标")
-        checks.append("D 组改判据仍保留选择，严格容差未通过")
+        assert page.get_by_text("安斯库姆四重奏").count() == 0
+        page.get_by_role("link", name="设置", exact=True).click()
+        expect(page.locator(".cap").first).to_be_visible()
+        shot("settings", True)
+        if page.locator('[data-id="install_docker"]').count():
+            page.locator('[data-id="install_docker"]').click()
+            expect(page.locator("dialog")).to_contain_text("Docker")
+            shot("permission", True)
+            click("暂不处理")
+            assert server.setup.last == {}
+        checks.append("设置入口与取消授权，未执行安装")
         plan = plan_for().model_dump(mode="json")
         plan["selected_experiment_id"] = "C"
         record(plan)
         expect(page.locator("input[value=C]")).to_be_checked()
         page.locator("input[value=B]").check()
+        expect(page.locator('[data-action="approve"]')).to_be_visible()
         submit()
         expect(page.locator(".work")).to_contain_text("曲线分布")
         checks.append("已选 C 的外部计划导入后改选 B")
@@ -179,7 +161,7 @@ def check(server, directory):
         expect(page.locator(".work")).to_contain_text("模块未接入")
         shot("missing", True)
         record(fixture(True))
-        expect(page.locator(".work")).to_contain_text("复现报告失败")
+        expect(page.locator(".work")).to_contain_text("暂时无法判断")
         expect(page.locator(".work")).to_contain_text("训练标记")
         expect(page.locator(".work")).to_contain_text("导入实测值")
         shot("warning", True)
@@ -198,7 +180,7 @@ def check(server, directory):
         expect(page.locator(".work")).to_contain_text("无法打开 PDF")
         checks.append("非法 JSON 模型和损坏 PDF 可恢复")
         home()
-        click("选择实验")
+        record(plan)
         stop()
         checks.append("确认前停止")
         if server.benchmark():
@@ -217,7 +199,7 @@ def check(server, directory):
             assert dl.value.path().read_bytes().startswith(b"PK")
             checks.append("真实 BERT PDF、固定快照静态检查和 Word 文件下载")
             home()
-            page.locator('[data-id="resnet"]').click()
+            upload(str(server.evaluation / "papers/resnet.pdf"), "pdf")
             expect(page.locator(".work")).to_contain_text("未找到候选")
             click("指定仓库")
             page.locator("dialog input").fill(
@@ -229,25 +211,39 @@ def check(server, directory):
                 "分析报告已生成", timeout=45000
             )
             with page.expect_download() as dl:
+                page.locator("aside details").last.locator("summary").click()
                 page.locator('[href$="/files/analysis"]').click()
             data = json.loads(dl.value.path().read_text("utf-8"))
             assert data["repo_candidates"] == [] and data["selected_repo_url"].endswith(
                 "deep-residual-networks"
             )
             checks.append("真实 ResNet 手动补选，自动排名仍为空")
-            page.get_by_role("link", name="评测集", exact=True).click()
-            expect(page.locator("table")).to_be_visible()
-            shot("evaluation", True)
-            page.locator("tbody th a").last.click()
-            expect(page.locator(".case-row").first).to_be_visible()
-            shot("case", True)
-            checks.append("评测概览和单篇明细")
+            home()
+            page.locator('[data-id="ndp"]').click()
+            expect(page.locator(".repo").first).to_contain_text("crisbodnar/ndp")
+            click("获取并检查仓库")
+            expect(page.locator(".setup-inline")).to_contain_text(
+                "0.0209", timeout=45000
+            )
+            shot("sample", True)
+            old = page.url
+            settings = page.locator('.setup-inline a[href^="#/settings/"]')
+            if settings.count():
+                settings.click()
+                page.get_by_text("返回论文任务", exact=True).first.click()
+                expect(page.locator(".setup-inline")).to_contain_text("0.0209")
+                assert page.url == old
+            page.reload()
+            expect(page.locator(".setup-inline")).to_be_visible()
+            checks.append("NDP 真实示例、预置资料来源、延期和刷新")
+            home()
+            shot("recent", True)
         page.get_by_role("link", name="任务记录", exact=True).click()
         page.locator("#filter").select_option("stopped")
         expect(page.locator("#records .record")).to_have_count(1)
         page.locator("#filter").select_option("")
         page.locator("#query").fill("Graphs")
-        expect(page.locator("#records .record")).to_have_count(4)
+        expect(page.locator("#records .record")).to_have_count(2)
         shot("history", True)
         checks.append("历史搜索与筛选")
         assert not errors, errors
@@ -263,7 +259,7 @@ def check(server, directory):
 
 
 def main():
-    base = ARTIFACTS_DIR / "studio-browser"
+    base = Path(os.getenv("STUDIO_TEST_OUTPUT", ARTIFACTS_DIR / "studio-browser"))
     base.mkdir(exist_ok=True, parents=True)
     directory = Path(mkdtemp(dir=base, prefix="run-"))
     print(directory, flush=True)
