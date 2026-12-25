@@ -21,7 +21,7 @@
 - [setup_dsh.ps1](../../../scripts/setup_dsh.ps1) 负责准备 Node 和 DSH。模型准备程序复用其安装逻辑，使用私有目录、隔离缓存和固定版本，检查版本和 SDK 配置。原脚本不变。优先复用现有兼容版本，必要时重新准备，不移除用户原环境。
 - [preflight.py](../../reproduction/preflight.py) 处理论文所需基础镜像的检查和拉取，[builder.py](../../reproduction/builder.py) 校验构建目录、执行镜像构建、记录失败与超时，[agent.py](../../reproduction/agent.py) 负责论文环境的受控修复、重新构建和人工提问。它们在用户确认构建后运行，与安装 Windows 系统组件分开。
 - [Windows 准备模块](windows/README.md) 优先复用现有引擎，签名和发布者校验通过才会运行官方安装程序。不会代替用户接受条款、调整 BIOS、重启电脑或者在系统中注册自动启动。参考 [Microsoft WSL 安装](https://learn.microsoft.com/zh-cn/windows/wsl/install)和 [Docker Desktop Windows 安装](https://docs.docker.com/desktop/setup/install/windows-install/)。
-- 预留空间是本工具的保守策略。模型运行组件要求至少 2 GiB。账户磁盘不足时，便携包所在磁盘空间足够可使用应用内的 `artifacts/model-runtime`。密钥不跟随运行程序移动。Windows 组件和 Docker 的预算按系统盘、安装目标和临时目录所在盘合并，即使便携包放在其他盘，仍需为系统盘保留可用空间。
+- 预留空间是本工具的保守策略。模型运行组件要求至少 2 GiB。账户磁盘不足时，便携包所在磁盘空间足够可使用应用内的 `artifacts/model-runtime`。密钥不跟随运行程序移动。[跨盘规划](windows/STORAGE.md)按 Windows、Docker 两阶段分别核对，按系统盘、程序、虚拟盘和解压位置合计，即使便携包放在其他盘，仍需为系统盘保留可用空间。
 
 ## 授权和凭据
 

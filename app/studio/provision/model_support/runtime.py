@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
 import re
@@ -18,6 +17,8 @@ from pathlib import Path
 import httpx
 
 from app import config
+from app.studio.evaluation.materials import sha256
+from app.studio.sources import BadDownload, download_checked
 
 DSH_VERSION = "0.2.1-rc.5"
 NODE_VERSION = "24.24.0"
@@ -33,6 +34,14 @@ MIN_FREE = 2 * 1024**3
 
 class SetupError(Exception):
     """Only fixed, user-facing messages may cross the Studio boundary."""
+
+
+class _DependencyConflict(SetupError):
+    pass
+
+
+class _RegistryUnavailable(SetupError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -110,7 +119,17 @@ def run_script(
 ) -> int:
     for name in ("tmp", "profile", "profile/Local", "profile/Roaming"):
         (base / name).mkdir(parents=True, exist_ok=True)
-    return subprocess.run(
+    setup = script == SETUP
+    env = private_env(base, node_dir)
+    if setup and base.name == "compatibility":
+        # Keep the approved package versions and build allowlist. A flat layout
+        # avoids junctions and resolves dependencies expecting a shared tree.
+        env.update(
+            PNPM_CONFIG_NODE_LINKER="hoisted",
+            PNPM_CONFIG_PACKAGE_IMPORT_METHOD="copy",
+            PNPM_CONFIG_AUTO_INSTALL_PEERS="true",
+        )
+    result = subprocess.run(
         [
             str(powershell()),
             "-NoLogo",
@@ -123,15 +142,46 @@ def run_script(
             str(script),
             *args,
         ],
-        env=private_env(base, node_dir),
+        env=env,
         cwd=base,
         timeout=timeout,
         creationflags=HIDDEN,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if setup else subprocess.DEVNULL,
+        stderr=subprocess.STDOUT if setup else subprocess.DEVNULL,
         check=False,
-    ).returncode
+    )
+    if setup and result.returncode:
+        _classify_setup_failure(result.stdout or b"")
+    return result.returncode
+
+
+def _classify_setup_failure(output: bytes) -> None:
+    """Match known installer diagnostics in memory. Never log or forward CLI text."""
+    output = output.lower()
+    if re.search(rb"enospc|no space left", output):
+        raise SetupError("模型组件安装空间不足，请预留至少 2 GiB 后重试。")
+    if re.search(rb"eacces|access is denied|unauthorizedaccess", output):
+        raise SetupError(
+            "模型组件目录或脚本权限不足，请检查应用目录写入和脚本权限后重试。"
+        )
+    if re.search(
+        rb"econnreset|econnrefused|etimedout|enotfound|eai_again|fetch failed|"
+        rb"err_pnpm_meta_fetch_fail|err_pnpm_fetch_5\d\d|socket hang up",
+        output,
+    ):
+        raise _RegistryUnavailable(
+            "npm 官方源连接中断。请确认可访问 registry.npmjs.org 后重新准备模型组件。"
+            "已保留校验通过的 Node.js 下载包和原运行环境。"
+        )
+    if re.search(
+        rb"err_pnpm_peer_dep_issues|eresolve|cannot find module|err_module_not_found|"
+        rb"err_pnpm_unsupported_engine|unexpected dsh version|junction",
+        output,
+    ):
+        raise _DependencyConflict(
+            "DSH 依赖版本仍有冲突。原运行环境已保留，请更新应用安装包后重新准备组件。"
+        )
 
 
 def _version(binary: Path, base: Path, node_dir: Path) -> str:
@@ -171,8 +221,7 @@ def versions(runtime: Runtime) -> tuple[str, str]:
 
 def compatible(node: str, dsh: str) -> bool:
     return bool(
-        node
-        and "-" not in node
+        re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}", node)
         and tuple(map(int, node.split("."))) >= (24, 9, 0)
         and dsh == DSH_VERSION
     )
@@ -237,19 +286,41 @@ def _node(directory: Path, base: Path) -> None:
     arch = architecture()
     name = f"node-v{NODE_VERSION}-win-{arch}"
     url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.zip"
-    archive = base / "node.zip"
-    digest = hashlib.sha256()
-    with httpx.stream("GET", url, trust_env=False, timeout=60) as response:
-        response.raise_for_status()
-        with archive.open("xb") as stream:
-            for chunk in response.iter_bytes():
-                digest.update(chunk)
-                stream.write(chunk)
-    if digest.hexdigest() != NODE_SHA256[arch]:
-        raise SetupError("Node.js 下载包校验失败，已终止安装。请检查网络后重试。")
-    with zipfile.ZipFile(archive) as source:
-        source.extractall(base)
-    (base / name).rename(directory)
+    archive = base / f"{name}.zip"
+    limit = 100_000_000
+
+    def verify(path):
+        if sha256(path) != NODE_SHA256[arch]:
+            raise BadDownload("Node.js 下载包校验失败，请检查官方源连接后重试。")
+
+    if archive.resolve() != archive.absolute():
+        raise SetupError("组件缓存目录发生重定向，请检查应用目录后重试。")
+    try:
+        if (
+            not archive.is_file()
+            or archive.stat().st_size > limit
+            or sha256(archive) != NODE_SHA256[arch]
+        ):
+            download_checked(url, archive, limit, verify, official_runtime=True)
+        with tempfile.TemporaryDirectory(
+            dir=directory.parent, prefix="extract-"
+        ) as tmp:
+            with zipfile.ZipFile(archive) as source:
+                source.extractall(tmp)
+            extracted = Path(tmp) / name
+            if not (extracted / "node.exe").is_file():
+                raise zipfile.BadZipFile
+            extracted.rename(directory)
+    except httpx.HTTPError:
+        raise SetupError(
+            "Node.js 官方源连接失败。请恢复对 nodejs.org 的访问后重试，原运行环境已保留。"
+        ) from None
+    except BadDownload as exc:
+        raise SetupError(str(exc)) from None
+    except (ValueError, zipfile.BadZipFile):
+        raise SetupError(
+            "Node.js 下载包不完整或过大，请更新应用安装包后重试。"
+        ) from None
 
 
 def install(root: Path, progress: Callable[[str], None]) -> None:
@@ -262,14 +333,35 @@ def install(root: Path, progress: Callable[[str], None]) -> None:
             "安装位置不可用。请确保有写入权限和至少 2 GiB 可用空间，然后重试。"
         )
     root.mkdir(parents=True, exist_ok=True)
+    compatibility = False
+    for attempt in range(2):
+        try:
+            _install_once(root, progress, compatibility=compatibility)
+            return
+        except (_DependencyConflict, _RegistryUnavailable) as exc:
+            if attempt:
+                raise
+            if isinstance(exc, _DependencyConflict):
+                compatibility = True
+                progress(
+                    "检测到依赖冲突，保留指定版本，改用独立的平铺依赖目录重试一次。"
+                )
+            else:
+                progress("npm 官方源连接中断，正在复用已校验的 Node.js 包重试一次。")
+
+
+def _install_once(root, progress, *, compatibility):
     # pnpm uses Windows junctions. Publish a pointer, never move its package tree.
     target = root / ("runtime-" + uuid.uuid4().hex[:12])
     target.mkdir()
     try:
         with tempfile.TemporaryDirectory(dir=root, prefix="setup-") as scratch:
-            base = Path(scratch)
-            progress(f"下载并校验 Node.js {NODE_VERSION}。")
-            _node(target / "node", base)
+            base = Path(scratch) / "compatibility" if compatibility else Path(scratch)
+            base.mkdir(exist_ok=True)
+            progress(
+                f"检查 Node.js {NODE_VERSION} 缓存，缺失或损坏时从官方源重新下载。"
+            )
+            _node(target / "node", root)
             progress(f"安装 DSH {DSH_VERSION} 及其依赖，首次安装可能需要几分钟。")
             code = run_script(
                 SETUP,
@@ -296,7 +388,10 @@ def install(root: Path, progress: Callable[[str], None]) -> None:
             progress("在空白目录中核对 Node.js 和 DSH 版本，加载 SDK 默认配置。")
             selected = Runtime.under(target)
             if not compatible(*versions(selected)):
-                raise SetupError("安装结果未通过版本检查，已保留原运行环境。")
+                raise _DependencyConflict(
+                    f"安装结果未通过版本检查，需要 Node.js 24.9 以上和 DSH {DSH_VERSION}。"
+                    "已保留原运行环境，请更新应用安装包后重试。"
+                )
             if not verify_sdk(selected):
                 raise SetupError("DSH 默认配置未通过离线检查，已保留原运行环境。")
             pointer = base / "runtime.txt"

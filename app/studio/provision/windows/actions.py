@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import shutil
 import subprocess
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import httpx
 
+from . import storage
 from .detect import Inventory, _local, system_dir
 
 _DOWNLOADS = {
@@ -129,7 +131,9 @@ def _verified(path: Path, *, microsoft: bool = False):
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
-def wsl(item: Inventory, update: bool, progress: Progress) -> int:
+def wsl(
+    item: Inventory, update: bool, progress: Progress, *, scratch: Path | None = None
+) -> int:
     if not item.launcher:
         raise StepError("缺少 Windows 自带的安装工具。请更新 Windows 后重新检查。")
     exe = item.launcher
@@ -138,6 +142,8 @@ def wsl(item: Inventory, update: bool, progress: Progress) -> int:
     elif item.wsl and not item.platform:
         exe = system_dir() / "dism.exe"
         flags = "'/Online','/Enable-Feature','/FeatureName:VirtualMachinePlatform','/All','/NoRestart'"
+        if scratch:
+            flags += ",('/ScratchDir:'+$env:P2R_WORK)"
     else:
         flags = "'--install','--no-distribution'"
     progress("正在核实 Windows 自带工具的数字签名。")
@@ -159,17 +165,22 @@ try {
 """,
             1800,
             P2R_SYSTEM_TOOL=str(exe),
+            **(
+                {"P2R_WORK": str(scratch), "TMP": str(scratch), "TEMP": str(scratch)}
+                if scratch
+                else {}
+            ),
         )
     return result.returncode
 
 
-def _download(arch: str, dest: Path, progress: Progress) -> None:
+def _download(arch: str, dest: Path, progress: Progress, *, url=None) -> None:
     progress("正在从 Docker 官网下载安装程序。")
     started = time.monotonic()
     try:
         with httpx.stream(
             "GET",
-            _DOWNLOADS[arch],
+            url or _DOWNLOADS[arch],
             headers={"Accept-Encoding": "identity"},
             timeout=45,
             follow_redirects=False,
@@ -193,6 +204,144 @@ def _download(arch: str, dest: Path, progress: Progress) -> None:
         raise StepError(
             "下载未完成。请检查网络和磁盘空间后重试，也可以从 Docker 官网安装。"
         ) from exc
+
+
+def _matches(path: Path) -> bool:
+    if (
+        path.resolve() != path
+        or not path.is_file()
+        or path.stat().st_size != storage.PACKAGE_BYTES
+    ):
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest() == storage.PINNED_SHA
+
+
+def cache_file(layout):
+    slot = storage.PINNED_BUILD + ("-alternate" if layout.get("alternate") else "")
+    return Path(layout["paths"]["scratch"]) / slot / "Docker Desktop Installer.exe"
+
+
+def import_package(layout, stream, length):
+    if length != storage.PACKAGE_BYTES:
+        raise ValueError("请选择 Docker Desktop 4.103.0 官方 Windows x64 安装包。")
+    target = cache_file(layout)
+    if target.resolve() != target:
+        raise ValueError("文件夹含重定向，请重新选择临时盘。")
+    if target.exists():
+        raise ValueError("此位置已有安装包，请重新检查或改用其他盘。")
+    if layout["selected"]["scratch"] == layout["system"] and layout["shortage"]:
+        raise ValueError("系统盘空间不足，请改用其他临时盘。")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(target.parent).free < length + storage.GIB:
+        raise ValueError("临时盘可用空间不足。")
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix="import-") as folder:
+        temp = Path(folder) / target.name
+        digest = hashlib.sha256()
+        left = length
+        with temp.open("xb") as staging:
+            while left:
+                chunk = stream.read(min(left, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("文件传输中断，请重新选择。")
+                staging.write(chunk)
+                digest.update(chunk)
+                left -= len(chunk)
+        if digest.hexdigest() != storage.PINNED_SHA:
+            raise ValueError("与官方文件校验值不一致，未加入安装缓存。")
+        with _verified(temp):
+            if not _matches(temp):
+                raise ValueError("文件已改变，未加入安装缓存。")
+        temp.rename(target)
+    return target
+
+
+def _source(item, base, progress, *, alternate=False):
+    pinned = item.arch == "amd64"
+    dest = (
+        base
+        / (
+            storage.PINNED_BUILD + ("-alternate" if alternate else "")
+            if pinned
+            else "arm64"
+        )
+        / "Docker Desktop Installer.exe"
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        if not pinned or _matches(dest):
+            progress("已匹配本地安装包，准备核验数字签名。")
+            return dest
+        raise StepError("安装包校验不符，未运行。请改选临时盘或核对已有文件。")
+    for attempt in range(2):
+        if shutil.disk_usage(base).free < storage.PACKAGE_BYTES + storage.GIB:
+            raise StepError("临时工作区可用空间不足，未继续下载。")
+        try:
+            with tempfile.TemporaryDirectory(dir=base, prefix="download-") as folder:
+                candidate = Path(folder) / dest.name
+                _download(
+                    item.arch,
+                    candidate,
+                    progress,
+                    url=_DOWNLOADS[item.arch].replace(
+                        "/Docker%", f"/{storage.PINNED_BUILD}/Docker%"
+                    )
+                    if pinned
+                    else None,
+                )
+                if pinned and not _matches(candidate):
+                    raise StepError("下载内容不符合官方校验值，已停止。")
+                with _verified(candidate):
+                    pass
+                candidate.rename(dest)
+            return dest
+        except StepError as exc:
+            if attempt or not isinstance(exc.__cause__, httpx.TransportError):
+                raise
+            progress("网络中断，正在重试一次。")
+    raise StepError("未能取得完整安装包。")
+
+
+def install_planned(item, progress, layout):
+    storage.recheck(layout, cached=bool(layout.get("package_ready")))
+    base = Path(layout["paths"]["scratch"])
+    base.mkdir(parents=True, exist_ok=True)
+    path = (
+        _source(item, base, progress, alternate=True)
+        if layout.get("alternate")
+        else _source(item, base, progress)
+    )
+    storage.recheck(layout, cached=True)
+    progress("正在核验安装包签名和发布者。")
+    with _verified(path):
+        if item.arch == "amd64" and not _matches(path):
+            raise StepError("安装包内容已变化，未运行。")
+        progress("请在 Windows 确认窗口核对发布者。程序与虚拟磁盘将分别安装。")
+        result = _powershell(
+            r"""
+$ErrorActionPreference='Stop'
+try {
+    $argsList=@('install','--backend=wsl-2','--no-windows-containers',('--installation-dir='+$env:P2R_APP),('--wsl-default-data-root='+$env:P2R_DISK))
+    $p = Microsoft.PowerShell.Management\Start-Process -FilePath $env:P2R_SIGNED_FILE -ArgumentList $argsList -WorkingDirectory $env:P2R_WORK -Verb RunAs -WindowStyle Normal -PassThru
+    $p.WaitForExit()
+    exit $p.ExitCode
+} catch {
+    if ($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.InnerException.NativeErrorCode -eq 1223) { exit 1223 }
+    exit 1
+}
+""",
+            1800,
+            P2R_SIGNED_FILE=str(path),
+            P2R_APP=layout["paths"]["program"],
+            P2R_DISK=layout["paths"]["disk"],
+            P2R_WORK=str(base),
+            TEMP=str(base),
+            TMP=str(base),
+        )
+    return result.returncode
 
 
 def install(item: Inventory, progress: Progress) -> int:

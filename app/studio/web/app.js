@@ -151,6 +151,18 @@ async function create(kind, body = {}) {
 }
 function upload(input, kind) {
   if (!input) return;
+  if (kind === "package") {
+    if (input.size !== 619714480)
+      return notify("安装包大小与官方版本不符。请选择 4.103.0 x64 安装包。");
+    return perform(async () => {
+      notify("正在本机验证安装包…");
+      await api("setup/package", input, {
+        "X-Paper2Run-Volume": file.dataset.target,
+      });
+      await route(true);
+      notify("安装包已通过校验，尚未安装。");
+    });
+  }
   if (kind === "dataset") {
     if (input.size > 64 * 1024 * 1024)
       return notify("数据文件不能超过 64 MB。");
@@ -172,6 +184,7 @@ document.addEventListener("click", (e) => {
   if (action === "close") return modal.close();
   if (action === "retry") return route();
   if (action === "restart") return perform(() => create(job.id + "/restart"));
+  if (action === "default-storage") return saveDrives(null);
   if (action === "check-setup") return perform(() => route());
   if (action === "configure") return perform(() => permission(el.dataset.id));
   if (action === "approve-setup")
@@ -188,6 +201,14 @@ document.addEventListener("click", (e) => {
       await api("jobs/" + job.id + "/resume", { version: job.version });
       await route();
     });
+  if (action === "package") {
+    file.accept = ".exe";
+    file.dataset.kind = "package";
+    file.dataset.target = el.dataset.target;
+    file.value = "";
+    file.click();
+    return;
+  }
   if (action === "dataset") {
     file.accept = "";
     file.dataset.kind = "dataset";
@@ -223,6 +244,20 @@ modal.addEventListener("submit", (e) => {
 });
 file.addEventListener("change", () => upload(file.files[0], file.dataset.kind));
 document.addEventListener("change", (e) => {
+  if (e.target.closest("#storage-form")) {
+    const form = $("#storage-form");
+    for (const option of form.querySelectorAll("select")) {
+      const hint = option.parentNode.querySelector("small");
+      hint.textContent = option.value + hint.textContent.slice(2);
+    }
+    for (const control of document.querySelectorAll(
+      '[data-click="configure"],[data-click="package"]',
+    ))
+      control.disabled = true;
+    const budget = $(".budget");
+    if (budget) budget.innerHTML = "<b>保存位置后将重新计算所需空间。</b>";
+    return;
+  }
   if (e.target.name === "candidate" && $("#chosen")) {
     $("#chosen").innerHTML = selected(job, e.target.value);
   }
@@ -252,3 +287,15 @@ window.addEventListener("hashchange", () => {
   route();
 });
 route();
+function saveDrives(drives) {
+  return perform(async () => {
+    await api("setup/storage", { drives });
+    await route(true);
+    notify("位置已保存，并已重新检查容量。未启动安装。");
+  });
+}
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "storage-form") return;
+  e.preventDefault();
+  saveDrives(Object.fromEntries(new FormData(e.target)));
+});

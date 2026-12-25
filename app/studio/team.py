@@ -20,6 +20,7 @@ from app.reproduction import (
 )
 from scripts import run_paper as cli
 
+from . import ndp
 from .jobs import Job, public, save_json
 
 
@@ -391,6 +392,13 @@ def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup
                     agent=agent,
                     workspace=job.workspace,
                 )
+            if ndp.epochs(job, spec.experiment_command) and hasattr(
+                spec, "writable_copy"
+            ):
+                spec.writable_copy = True
+                spec.warnings.append(
+                    "NDP 将在容器内副本中写入测试记录。单次运行不能替代论文的多次实验。"
+                )
             path = job.workspace / "planning" / "spec.json"
             save_json(path, spec.model_dump(mode="json"))
             job.update(
@@ -436,6 +444,10 @@ def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup
         job.check()
         folder = job.workspace / "reproduction"
         folder.mkdir(exist_ok=True)
+        measured = ndp.evidence(job, spec.experiment_command, output.experiment_run)
+        if measured:
+            save_json(folder / "ndp-check.json", measured)
+            job.update(ndp_check=measured)
         save_json(folder / "result.json", output.model_dump(mode="json"))
         for stage in output.stages:
             job.log("阶段记录", f"{stage.stage} · {stage.status} · {stage.message}")

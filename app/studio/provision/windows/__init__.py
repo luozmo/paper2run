@@ -6,8 +6,9 @@ import re
 import subprocess
 import threading
 import time
+from pathlib import Path
 
-from . import actions
+from . import actions, storage
 from .detect import Inventory, docker_bin, inventory
 
 __all__ = ["docker_bin", "perform", "probe"]
@@ -30,7 +31,7 @@ _ACTIONS = {
     "install_docker": (
         "安装 Docker Desktop",
         (
-            "将从 Docker 官网下载安装包并核对数字签名，只为当前用户安装。"
+            "将从 Docker 官网下载安装包并核对数字签名，使用全用户安装以指定程序和虚拟磁盘位置，需管理员权限。"
             "首次使用时需自行决定是否接受许可，部分用途可能需要付费。工作台不会代为同意或购买。"
         ),
     ),
@@ -86,6 +87,11 @@ def _plan(item: Inventory) -> dict:
             else ("unknown" if item.wsl else "missing"),
             "docker": "desktop" if item.desktop else "cli" if item.cli else "missing",
             "restart_required": status == "restart",
+            "platform": item.platform,
+            "hypervisor": item.hypervisor,
+            "build": item.build,
+            "arch": item.arch,
+            "older_windows": item.build == 19045,
         }
 
     if engine == "ready":
@@ -133,6 +139,12 @@ def _plan(item: Inventory) -> dict:
         )
     if item.restart or _restart_required:
         return state("restart", "Windows 有待完成的更改。" + _REBOOT)
+    if item.platform and item.hypervisor is False:
+        return state(
+            "hypervisor",
+            "虚拟机平台已启用，监控程序还未运行。请先保存工作，重启后复查。若仍不可用，请联系管理员核对启动策略。",
+            url=_WSL,
+        )
     if item.desktop and engine == "installed":
         return state(
             "start", "安装完成。请打开 Docker Desktop 完成首次设置。", "start_docker"
@@ -185,7 +197,7 @@ def _plan(item: Inventory) -> dict:
 
 
 def probe() -> dict:
-    """No subprocess, elevation, network, installation, or service activation."""
+    """Read-only Windows inventory, no installation or activation."""
     try:
         return _plan(inventory())
     except (OSError, ValueError, AttributeError, TypeError):
@@ -206,7 +218,9 @@ def _result(status: str, message: str, ok: bool = False) -> dict:
     }
 
 
-def _perform(item: Inventory, action: str, progress: actions.Progress) -> dict:
+def _perform(
+    item: Inventory, action: str, progress: actions.Progress, layout=None
+) -> dict:
     global _last, _restart_required
     if _plan(item)["action"] != action:
         return _result("changed", "当前需要的步骤已变化。请重新检查后确认。")
@@ -230,10 +244,23 @@ def _perform(item: Inventory, action: str, progress: actions.Progress) -> dict:
             True,
         )
     progress("正在检查系统盘和临时文件夹的可用空间。")
-    actions.require_space(docker=action == "install_docker")
-    if action == "install_docker":
+    if layout:
+        current = storage.recheck(layout, cached=bool(layout.get("package_ready")))
+        current["package_ready"] = layout.get("package_ready", False)
+        current["alternate"] = layout.get("alternate", False)
+        if action == "install_docker":
+            code = actions.install_planned(item, progress, current)
+        else:
+            scratch = Path(current["paths"]["scratch"]) / "Windows"
+            scratch.mkdir(parents=True, exist_ok=True)
+            if scratch.resolve() != scratch:
+                raise actions.StepError("临时工作区位置改变，请重新选择。")
+            code = actions.wsl(item, action == "update_wsl", progress, scratch=scratch)
+    elif action == "install_docker":
+        actions.require_space(docker=True)
         code = actions.install(item, progress)
     else:
+        actions.require_space(docker=False)
         code = actions.wsl(item, action == "update_wsl", progress)
     if code in (1223, 1602, 0x800704C7):
         return _result("cancelled", "系统操作已取消。可以稍后重新检查并继续。")
@@ -243,17 +270,32 @@ def _perform(item: Inventory, action: str, progress: actions.Progress) -> dict:
             "安装未成功。请先检查网络、磁盘和管理员权限，再重新检查，或参阅官方说明。",
         )
     after = inventory()
-    if code == 3010 or after.restart:
+    if (
+        code == 3010
+        or after.restart
+        or (not item.platform and after.platform and after.hypervisor is False)
+    ):
         _restart_required = True
         return _result("restart", "系统已接受更改。" + _REBOOT, True)
     if action == "install_docker":
         if after.desktop and after.cli:
+            if (
+                layout
+                and after.desktop.parent.resolve()
+                != Path(layout["paths"]["program"]).resolve()
+            ):
+                return _result(
+                    "unverified",
+                    "找到了 Docker，但程序实际位置与选定位置不一致。请核对后再启动。",
+                )
             _last = (after.context, time.monotonic() + 900, "installed")
             return _result(
                 "installed",
                 "已找到 Docker Desktop 和客户端。请打开它并完成首次设置。",
                 True,
             )
+    elif after.blocker:
+        return _result("unverified", after.blocker)
     elif _version(after) >= (2, 1, 5) and after.platform:
         return _result("installed", "已找到 Windows 运行组件，可以继续准备实验。", True)
     elif after.platform and not item.platform and after.wsl:
@@ -264,14 +306,14 @@ def _perform(item: Inventory, action: str, progress: actions.Progress) -> dict:
     )
 
 
-def perform(action: str, progress: actions.Progress) -> dict:
+def perform(action: str, progress: actions.Progress, *, layout=None) -> dict:
     """Perform one allowlisted, currently applicable step. Caller owns user confirmation."""
     if not isinstance(action, str) or action not in _ACTIONS:
         return _result("invalid", "不支持这个操作。请重新检查。")
     if not _LOCK.acquire(blocking=False):
         return _result("busy", "已有一项操作正在进行，请等待它结束。")
     try:
-        return _perform(inventory(), action, progress)
+        return _perform(inventory(), action, progress, layout)
     except actions.StepError as exc:
         return _result("failed", str(exc))
     except subprocess.TimeoutExpired:

@@ -23,6 +23,7 @@ from app.pipeline import Paper2RunPipeline
 from app.repo_discovery import (
     GitHubApiError,
     GitHubRepoDiscovery,
+    RepositoryAcquisitionError,
     RepositoryDiscoveryError,
 )
 from app.repo_inspection import RepositoryInspector
@@ -127,15 +128,24 @@ def render(job, report):
 class ReviewedDiscovery:
     """Feed exactly the candidate set the person reviewed into the pipeline."""
 
-    def __init__(self, service, candidates):
+    def __init__(self, service, candidates, job=None):
         self.service = service
         self.candidates = candidates
+        self.job = job
 
     def discover(self, *, paper, paper_text):
         return self.candidates
 
     def acquire(self, *, repo_url):
-        return self.service.acquire(repo_url=repo_url)
+        try:
+            return self.service.acquire(repo_url=repo_url)
+        except RepositoryAcquisitionError:
+            if self.job is None:
+                raise
+            self.job.log("仓库获取", "Git 获取未完成，尝试同一公开仓库的固定版本归档。")
+            return archive_source(
+                self.job.directory / "repositories", repo_url, progress=self.job.log
+            )
 
 
 def example(job, case, root):
@@ -298,7 +308,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     job.log("仓库获取", f"已确认 {selected}", repository=selected)
     # The approved URL and the untouched discovery ranking serve different purposes.
     report = report.model_copy(update={"selected_repo_url": selected})
-    service = ReviewedDiscovery(discovery, automatic)
+    service = ReviewedDiscovery(discovery, automatic, job)
     from .evaluation.benchmark import PinnedSource
 
     if (case := pinned.get(selected.lower())) is not None:

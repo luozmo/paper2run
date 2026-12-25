@@ -58,6 +58,7 @@ const fileLabel = {
   build: "构建日志",
   dockerfile: "Dockerfile",
   result: "工作流结果",
+  ndp: "NDP 单次运行核对",
   measurements: "计算明细",
   data: "原始观测值",
   markdown: "分析报告 · Markdown",
@@ -296,15 +297,19 @@ function results(j) {
           /(train|训练)/i.test(c.observation.raw_text) ||
           (c.target?.unit || "") !== (c.observation.unit || ""),
       ));
-  const heading = uncertain
-    ? "暂时无法判断" + (failure ? "，" + stageName[failure.stage] + "失败" : "")
-    : r.status === "failed" || failure
-      ? (v ? metricTitle[v.status] + "，" : "") +
-        (stageName[failure?.stage] || "流程") +
-        "失败"
-      : v
-        ? metricTitle[v.status]
-        : inconclusive;
+  const heading =
+    j.ndp_check?.mse != null
+      ? "已取得单次测试结果，论文结论待核对"
+      : uncertain
+        ? "暂时无法判断" +
+          (failure ? "，" + stageName[failure.stage] + "失败" : "")
+        : r.status === "failed" || failure
+          ? (v ? metricTitle[v.status] + "，" : "") +
+            (stageName[failure?.stage] || "流程") +
+            "失败"
+          : v
+            ? metricTitle[v.status]
+            : inconclusive;
   const missing = r.stages
     .filter((s) => s.status === "not_configured")
     .map((s) => stageName[s.stage])
@@ -314,6 +319,7 @@ function results(j) {
  ${note(run?.error_summary, "warn")}${note(j.needs_human, "warn")}${note(missing ? "模块未接入：" + missing : "", "warn")}
  ${note(r.warnings?.join(" "), "warn")}${v ? detail("后台原始判定", note(v.summary)) : ""}
  </div>
+ ${j.ndp_check ? note(j.ndp_check.issue || "第 " + j.ndp_check.epochs + " 轮测试 MSE 为 " + num(j.ndp_check.mse) + "。" + j.ndp_check.note, "warn") : ""}
  ${metrics(r, j.source === "import")}
  ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`).join(""), !v || !!failure)}
  `;

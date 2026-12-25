@@ -63,13 +63,13 @@ export function notify(message) {
   box.hidden = false;
   toast = setTimeout(() => (box.hidden = true), 6000);
 }
-export async function api(path, body) {
+export async function api(path, body, extraHeaders = {}) {
   const opt =
     body === undefined
       ? {}
       : {
           method: "POST",
-          headers: { "X-Paper2Run": "studio" },
+          headers: { "X-Paper2Run": "studio", ...extraHeaders },
           body: body instanceof File ? body : JSON.stringify(body),
         };
   const response = await fetch("/api/" + path, opt);

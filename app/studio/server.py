@@ -37,6 +37,7 @@ FILES = {
     "build": "workspace/environment/build.log",
     "dockerfile": "workspace/environment/Dockerfile",
     "result": "workspace/reproduction/result.json",
+    "ndp": "workspace/reproduction/ndp-check.json",
     "measurements": "workspace/reproduction/fit.json",
     "comparison": "workspace/reproduction/comparison.md",
     "snapshot": "workspace/reproduction/reproduction.json",
@@ -312,6 +313,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         jobs = self.server.jobs
+        if path == "/api/setup/package":
+            if "Transfer-Encoding" in self.headers:
+                raise ValueError("安装包大小未知。")
+            return self.respond(
+                self.server.setup.add_package(
+                    self.rfile,
+                    int(self.headers.get("Content-Length", 0)),
+                    self.headers.get("X-Paper2Run-Volume"),
+                )
+            )
+        if path == "/api/setup/storage":
+            selection = json.loads(self.body(1024))
+            if not isinstance(selection, dict) or "drives" not in selection:
+                raise ValueError("请核对所选位置。")
+            return self.respond(self.server.setup.preferences(selection["drives"]))
         if path in {"/api/setup/prepare", "/api/setup/confirm"}:
             request = json.loads(self.body(4096))
             if not isinstance(request, dict):

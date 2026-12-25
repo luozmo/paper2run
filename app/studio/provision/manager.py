@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import secrets
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 from ..jobs import Conflict, now, public, save_json
 from . import model, windows
+from .windows import storage
 
 MODEL_ACTIONS = {
     "install": (
@@ -67,6 +69,18 @@ class Setup:
         self.last = {}
         self.advice = None
         self.facts = {}
+        self.preference = root / "volumes.json"
+        self.layout = None
+        self.cached = None
+        self.placement = None
+        self.target_id = None
+        self.choice = None
+        if self.preference.is_file():
+            try:
+                saved = json.loads(self.preference.read_text(encoding="utf-8"))
+                self.choice = saved if isinstance(saved, dict) else None
+            except (ValueError, OSError):
+                pass
         if self.file.is_file():
             try:
                 record = json.loads(self.file.read_text(encoding="utf-8"))
@@ -85,23 +99,65 @@ class Setup:
     def _probe(self):
         model_info = self.provider.probe()
         system = self.engine.probe()
-        if self.engine is windows and system.get("action") in {
-            "install_docker",
-            "install_wsl",
-            "update_wsl",
-        }:
-            try:
-                self.engine.actions.require_space(
-                    docker=system["action"] == "install_docker"
-                )
-            except self.engine.actions.StepError as exc:
-                system["space_warning"] = str(exc)
+        self.layout = None
+        if self.engine is windows and system.get("supported") and system.get("build"):
+            phase = (
+                "platform"
+                if system.get("action") in ("install_wsl", "update_wsl")
+                else "docker"
+            )
+            installing = system.get("action") in {
+                "install_docker",
+                "install_wsl",
+                "update_wsl",
+            }
+            if installing or self.choice:
+                try:
+                    self.layout = storage.scan(self.choice, phase=phase)
+                    if system.get("arch") == "amd64":
+                        self._inspect_packages(system, phase)
+                    if self.placement != self._binding():
+                        self.placement = self._binding()
+                        self.target_id = secrets.token_hex(16)
+                except (ValueError, windows.actions.StepError, OSError) as exc:
+                    if installing:
+                        system["space_warning"] = (
+                            str(exc)
+                            if not isinstance(exc, OSError)
+                            else "请重新核实目标文件夹的访问权限。"
+                        )
+                        system["reset"] = True
+                if self.layout:
+                    layout = {k: v for k, v in self.layout.items() if k != "volume_ids"}
+                    layout["editable"] = installing
+                    layout["target_id"] = self.target_id
+                    if (
+                        installing
+                        and layout["shortage"]
+                        and not system.get("space_warning")
+                    ):
+                        system["space_warning"] = layout["shortage"]
+                    if not installing:
+                        layout["actual"] = storage.inspection(
+                            self.layout, windows.inventory().desktop
+                        )
+                    system["storage"] = layout
         actions = {}
         for item in model_info["actions"]:
             if item in MODEL_ACTIONS:
                 actions[item] = MODEL_ACTIONS[item]
         if system.get("action") in SYSTEM:
-            actions[system["action"]] = (system["label"], system["detail"])
+            detail = system["detail"]
+            if self.layout and system["action"] in {
+                "install_wsl",
+                "update_wsl",
+                "install_docker",
+            }:
+                paths = self.layout["paths"]
+                detail += f" 本次临时工作区 {paths['scratch']}。"
+                if system["action"] == "install_docker":
+                    detail += f" 程序 {paths['program']}。镜像与容器 {paths['disk']}。"
+            actions[system["action"]] = (system["label"], detail)
         if "install" in actions and model_info.get("install_note"):
             label, description = actions["install"]
             actions["install"] = (label, description + " " + model_info["install_note"])
@@ -135,6 +191,94 @@ class Setup:
                 self._probe()
             return {**self.current, "last": dict(self.last), "advice": self.advice}
 
+    def _inspect_packages(self, system, phase):
+        for alternate in (False, True):
+            self.layout["alternate"] = alternate
+            package = windows.actions.cache_file(self.layout)
+            try:
+                if not package.exists():
+                    return
+                if package.resolve() != package:
+                    raise ValueError("缓存路径重定向")
+                stamp = (package, package.stat().st_size, package.stat().st_mtime_ns)
+                if self.cached != stamp:
+                    if not windows.actions._matches(package):
+                        raise ValueError("校验值不符")
+                    with windows.actions._verified(package):
+                        self.cached = stamp
+                self.layout = storage.scan(
+                    self.layout["selected"], phase=phase, cached=True
+                )
+                self.layout.update(package_ready=True, alternate=alternate)
+                return
+            except (
+                ValueError,
+                windows.actions.StepError,
+                OSError,
+                subprocess.TimeoutExpired,
+            ):
+                self.layout["cache_issue"] = (
+                    "已有安装包无法核验，保留原文件，改用独立备用位置。"
+                )
+        self.layout["cache_issue"] = (
+            "主、备用安装包均无法核验，请检查网络、系统时间或改选临时盘。"
+        )
+        self.layout["cache_blocked"] = True
+        if phase == "docker":
+            system["space_warning"] = self.layout["cache_issue"]
+
+    def add_package(self, stream, length, target_id):
+        with self.lock:
+            if self.engine is not windows or self.last.get("running"):
+                raise Conflict("请在当前操作结束后再试。")
+            before = self._binding()
+            system = self.view(refresh=True)["system"]
+            if (
+                not self.layout
+                or not target_id
+                or target_id != self.target_id
+                or self.layout.get("cache_blocked")
+                or system.get("arch") != "amd64"
+                or not system["storage"]["editable"]
+                or (before and before != self._binding())
+            ):
+                raise Conflict("目标已变化，请重新选择。")
+            self.ticket = None
+            try:
+                windows.actions.import_package(self.layout, stream, length)
+                self.choice = self.layout["selected"]
+                save_json(self.preference, self.choice)
+            except subprocess.TimeoutExpired:
+                raise ValueError("签名检查超时，请检查网络后重试。") from None
+            except windows.actions.StepError as exc:
+                raise ValueError(str(exc)) from None
+            return self.view(refresh=True)
+
+    def preferences(self, choice):
+        with self.lock:
+            if self.last.get("running") or self.engine is not windows:
+                raise Conflict("当前不能更改路径。")
+            info = self.view(refresh=True)["system"]
+            if info["action"] not in {"install_wsl", "update_wsl", "install_docker"}:
+                raise Conflict("已安装的程序和数据不会自动迁移。")
+            plan = storage.scan(
+                choice,
+                phase="docker" if info["action"] == "install_docker" else "platform",
+            )
+            self.ticket = None
+            self.choice = plan["selected"]
+            save_json(self.preference, self.choice)
+            return self.view(refresh=True)
+
+    def _binding(self):
+        if self.layout is None:
+            return None
+        return (
+            storage.fingerprint(self.layout),
+            self.layout.get("alternate"),
+            self.layout.get("package_ready"),
+        )
+
     def prepare(self, action):
         with self.lock:
             if self.last.get("running"):
@@ -151,6 +295,7 @@ class Setup:
                 dict(self.facts),
                 time.monotonic(),
                 info["model"].get("install_location"),
+                self._binding(),
             )
             return {"ticket": ticket, "action": action, **info["actions"][action]}
 
@@ -158,7 +303,7 @@ class Setup:
         with self.lock:
             if not self.ticket or (action, ticket) != self.ticket[:2]:
                 raise Conflict("授权已失效，请重新核对操作。")
-            previous, issued, location = self.ticket[2:]
+            previous, issued, location, binding = self.ticket[2:]
             self.ticket = None
             self.view(refresh=True)
             if (
@@ -166,9 +311,17 @@ class Setup:
                 or self.last.get("running")
                 or action not in self.current["actions"]
                 or self.facts != previous
+                or binding != self._binding()
+                or (action in SYSTEM and self.current["system"].get("space_warning"))
                 or location != self.current["model"].get("install_location")
             ):
                 raise Conflict("本机状态已变化，请重新检查。")
+            if (
+                action in {"install_docker", "install_wsl", "update_wsl"}
+                and self.layout
+            ):
+                self.choice = self.layout["selected"]
+                save_json(self.preference, self.choice)
             self.advice = None
             self.last = {
                 "at": now(),
@@ -196,7 +349,16 @@ class Setup:
                 result = {"ok": True, "message": "已生成建议，尚未执行任何修改。"}
             else:
                 handler = self.engine if action in SYSTEM else self.provider
-                result = handler.perform(action, progress)
+                if handler is windows and action in {
+                    "install_docker",
+                    "install_wsl",
+                    "update_wsl",
+                }:
+                    if self.layout is None:
+                        raise ValueError("尚未核对存储位置。")
+                    result = handler.perform(action, progress, layout=self.layout)
+                else:
+                    result = handler.perform(action, progress)
         except Exception:  # noqa: BLE001 - never forward subprocess or provider text
             result = {
                 "ok": False,

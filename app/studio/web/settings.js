@@ -1,3 +1,4 @@
+import { storage } from "./storage.js";
 import { esc, icon, external, popup, api } from "./ui.js";
 export function settings(info, cap, id) {
   const { model, system, actions, last, advice } = info;
@@ -47,16 +48,17 @@ export function settings(info, cap, id) {
  ${item(
    "play",
    "运行论文实验",
-   system.space_warning || system.message,
+   system.message,
    system.space_warning
-     ? `<span class="muted">空间不足 · 已暂停</span>`
+     ? `<span class="storage-blocked">${esc(system.space_warning)}${system.reset ? `<button class="link" data-click="default-storage">重新检测</button>` : ""}</span>`
      : button(system.action),
-   `<details><summary>运行条件 ${icon("chevron-down")}</summary>
- <p>${esc(system.detail)}</p><p>Windows 运行组件 · ${esc(system.wsl)}<br>Docker · ${esc(system.docker)}</p>
+   `${system.older_windows ? `<p class="win-notice">Windows 10 已过常规支持期，当前 Docker 版本的兼容性需要实测。</p>` : ""}<details><summary>运行条件 ${icon("chevron-down")}</summary>
+ <p>${esc(system.detail)}</p><p>WSL · ${esc(system.wsl === "missing" ? "未安装" : system.wsl)}<br>虚拟机平台 · ${system.platform == null ? "待核对" : system.platform ? "已启用" : "未启用"}<br>Docker · ${esc(system.docker === "missing" ? "未检测到" : system.docker)}</p>
  <p>${cap.runner ? "包含实验执行器" : "此版本仅能准备数据"} · ${cap.metrics ? "包含指标比较" : "此版本不含指标判定"}</p>
  ${external(system.url, "官方安装说明")}</details>`,
    system.ready && cap.runner,
  )}
+ ${storage(system, last.running)}
  ${id ? `<div class="actions"><a class="primary" href="#/job/${esc(id)}">返回论文任务 ${icon("arrow-right")}</a></div>` : ""}`;
 }
 export async function permission(action) {

@@ -17,7 +17,7 @@ def main():
     except OSError as exc:
         if args.port is not None or exc.errno not in {errno.EADDRINUSE, 10048}:
             raise
-        service=Studio(port=0)
+        service = Studio(port=0)
     with service as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print("Paper2Run  " + url, flush=True)
