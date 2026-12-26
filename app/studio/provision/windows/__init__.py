@@ -264,10 +264,15 @@ def _perform(
         code = actions.wsl(item, action == "update_wsl", progress)
     if code in (1223, 1602, 0x800704C7):
         return _result("cancelled", "系统操作已取消。可以稍后重新检查并继续。")
+    if code in (60001, 1460):
+        return _result(
+            "authorization_incomplete",
+            f"未能确认安装程序启动（{code}）。若管理员窗口已关闭，请在电脑前重试；如安装器已打开，请先查看该窗口。",
+        )
     if code not in (0, 3010):
         return _result(
             "failed",
-            "安装未成功。请先检查网络、磁盘和管理员权限，再重新检查，或参阅官方说明。",
+            f"安装未成功（退出码 {code}）。请检查安装窗口、磁盘和管理员权限，再重新检查。",
         )
     after = inventory()
     if (

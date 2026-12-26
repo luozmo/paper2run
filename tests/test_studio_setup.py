@@ -80,6 +80,22 @@ def test_action_requires_fresh_approval(tmp_path):
         m.confirm(req["action"], req["ticket"])
 
 
+@pytest.mark.parametrize("live, expect_restart", [(True,False), (False,True), (None,True)])
+def test_reboot_feedback_uses_live_state(tmp_path,monkeypatch,live,expect_restart):
+    local=Local()
+    state=local.probe()
+    state.update(platform=True,hypervisor=live)
+    monkeypatch.setattr(local,"probe",lambda:state)
+    (tmp_path/"setup.json").write_text(json.dumps({
+        "action":"install_wsl","ok":True,"restart_required":True,
+        "message":"等待重启","running":False}),encoding="utf8")
+    m=Setup(tmp_path,engine=local,provider=local)
+    last=m.view()["last"]
+    assert last["restart_required"] is expect_restart
+    assert ("重启生效" in last["message"]) is (not expect_restart)
+    assert not local.calls
+
+
 def test_diagnosis_requires_another_confirmation(tmp_path):
     local = Local()
     m = Setup(tmp_path, engine=local, provider=local)

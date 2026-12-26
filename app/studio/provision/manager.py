@@ -99,6 +99,17 @@ class Setup:
     def _probe(self):
         model_info = self.provider.probe()
         system = self.engine.probe()
+        if (
+            self.last.get("restart_required")
+            and self.last.get("action") in {"install_wsl", "update_wsl"}
+            and system.get("platform") is True
+            and system.get("hypervisor") is True
+            and system.get("restart_required") is False
+        ):
+            self.last.update(
+                restart_required=False,
+                message="已确认重启生效。Windows 虚拟机平台正在运行。",
+            )
         self.layout = None
         if self.engine is windows and system.get("supported") and system.get("build"):
             phase = (
@@ -156,6 +167,8 @@ class Setup:
                 paths = self.layout["paths"]
                 detail += f" 本次临时工作区 {paths['scratch']}。"
                 if system["action"] == "install_docker":
+                    if self.layout.get("package_ready"):
+                        detail = detail.replace("将从 Docker 官网下载安装包并核对数字签名", "将复用本机已验证的官方安装包，并在启动前复核签名")
                     detail += f" 程序 {paths['program']}。镜像与容器 {paths['disk']}。"
             actions[system["action"]] = (system["label"], detail)
         if "install" in actions and model_info.get("install_note"):
@@ -341,6 +354,7 @@ class Setup:
         def progress(text):
             with self.lock:
                 self.last["message"] = public(text)
+                save_json(self.file, self.last)
 
         advice = None
         try:
@@ -371,6 +385,7 @@ class Setup:
             self.last.update(
                 running=False,
                 ok=bool(result.get("ok")),
+                status=result.get("status", ""),
                 message=public(result.get("message", "操作结束")),
                 restart_required=bool(result.get("restart_required")),
                 at=now(),

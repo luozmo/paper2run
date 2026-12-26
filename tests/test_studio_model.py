@@ -221,6 +221,18 @@ def test_prefer_private_install_on_fresh_machine(monkeypatch, sandbox):
     assert not sandbox.exists() and not config.ARTIFACTS_DIR.exists()
 
 
+def test_use_more_spacious_application_disk_when_both_qualify(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    system = PureWindowsPath("C:/user/model")
+    app = PureWindowsPath("D:/app/model")
+    monkeypatch.setattr(model, "_root", lambda: system)
+    monkeypatch.setattr(model, "_portable", lambda: app)
+    monkeypatch.setattr(runtime, "available", lambda p: (5 if p == system else 28) * 1024**3)
+    location, info = model._storage(False, True)
+    assert location == "portable" and "D:" in info
+
+
 def test_existing_compatible_runtime_survives_stale_pointers(monkeypatch, sandbox):
     portable = config.ARTIFACTS_DIR / "model-runtime"
     for root in (sandbox, portable):

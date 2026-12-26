@@ -84,9 +84,11 @@ def _storage(installed: bool, supported: bool) -> tuple[str, str]:
     private_dir, portable_dir = _root(), _portable()
     private_free = runtime.available(private_dir)
     # Keep space for Windows servicing when the app can use a different volume.
-    if (private_dir.drive.casefold() != portable_dir.drive.casefold()
-        and private_free < 2 * runtime.MIN_FREE
-        and runtime.available(portable_dir) >= runtime.MIN_FREE):
+    separate = private_dir.drive.casefold() != portable_dir.drive.casefold()
+    app_free = runtime.available(portable_dir) if separate else 0
+    if separate and app_free >= runtime.MIN_FREE and (
+        private_free < 2 * runtime.MIN_FREE or app_free > private_free
+    ):
         return "portable", (
             f"为保留系统盘空间，运行组件将安装到应用所在磁盘 {portable_dir.drive}，需预留 2 GiB。"
             "密钥仍保存在当前 Windows 账户的私有目录。"

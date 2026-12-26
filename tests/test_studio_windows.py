@@ -107,6 +107,8 @@ def test_confirmed_step_is_rechecked_and_serialized(monkeypatch):
         (3010, "restart"),
         (1223, "cancelled"),
         (1602, "cancelled"),
+        (1460, "authorization_incomplete"),
+        (60001, "authorization_incomplete"),
         (8, "failed"),
     ],
 )

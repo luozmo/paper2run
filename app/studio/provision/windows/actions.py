@@ -65,12 +65,36 @@ def require_space(*, docker: bool, downloaded: bool = False) -> None:
         ) from exc
 
 
-def _powershell(script: str, timeout: int, **extra: str) -> subprocess.CompletedProcess:
+def _powershell(script: str, timeout: int, *, on_start=None, **extra: str) -> subprocess.CompletedProcess:
     system = system_dir()
     shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     env = {**os.environ, "PSModulePath": str(shell.parent / "Modules"), **extra}
+    args = [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+    if on_start is not None:
+        # Wait for Start-Process to return an actual installer handle after elevation.
+        with tempfile.TemporaryDirectory(dir=extra["P2R_WORK"], prefix="launch-") as work:
+            marker = Path(work) / "started"
+            env["P2R_LAUNCHED"] = str(marker)
+            started = False
+            deadline = time.monotonic() + timeout
+            with subprocess.Popen(
+                args, shell=False, cwd=system, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW,
+            ) as process:
+                while process.poll() is None:
+                    if not started and marker.exists():
+                        started = True
+                        on_start()
+                    if time.monotonic() >= deadline:
+                        # Stop only our waiter; never terminate an elevated installer.
+                        process.kill()
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    time.sleep(0.3)
+                if not started and marker.exists():
+                    on_start()
+                return subprocess.CompletedProcess(args, process.returncode)
     return subprocess.run(
-        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+        args,
         check=False,
         shell=False,
         cwd=system,
@@ -319,21 +343,29 @@ def install_planned(item, progress, layout):
     with _verified(path):
         if item.arch == "amd64" and not _matches(path):
             raise StepError("安装包内容已变化，未运行。")
-        progress("请在 Windows 确认窗口核对发布者。程序与虚拟磁盘将分别安装。")
+        progress("等待 Windows 管理员确认。请核对 Docker Inc 发布者和安装包来源。")
         result = _powershell(
             r"""
 $ErrorActionPreference='Stop'
 try {
     $argsList=@('install','--backend=wsl-2','--no-windows-containers',('--installation-dir='+$env:P2R_APP),('--wsl-default-data-root='+$env:P2R_DISK))
     $p = Microsoft.PowerShell.Management\Start-Process -FilePath $env:P2R_SIGNED_FILE -ArgumentList $argsList -WorkingDirectory $env:P2R_WORK -Verb RunAs -WindowStyle Normal -PassThru
+    if ($null -eq $p) { exit 60001 }
+    try { [IO.File]::WriteAllText($env:P2R_LAUNCHED, "1") } catch {}
     $p.WaitForExit()
     exit $p.ExitCode
 } catch {
-    if ($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.InnerException.NativeErrorCode -eq 1223) { exit 1223 }
-    exit 1
+    $e = $_.Exception
+    while ($null -ne $e) {
+        if ($e.NativeErrorCode -eq 1223 -or ($e.HResult -band 65535) -eq 1223) { exit 1223 }
+        if ($e.NativeErrorCode -eq 1460) { exit 1460 }
+        $e = $e.InnerException
+    }
+    exit 60001
 }
 """,
             1800,
+            on_start=lambda: progress("Docker 安装程序已启动。请查看安装窗口，完成前请勿重复启动。"),
             P2R_SIGNED_FILE=str(path),
             P2R_APP=layout["paths"]["program"],
             P2R_DISK=layout["paths"]["disk"],
