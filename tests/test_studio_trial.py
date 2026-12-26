@@ -120,7 +120,7 @@ def test_provenance_downloads_restricted_to_trial_run(sample):
         ndp_check={"file": "copy-003-test_mse_history.npy"},
         result={"experiment_run": {"output_dir": str(out)}},
     )
-    assert {"ndp_mse", "ndp_stdout"} <= server.outputs(job).keys()
+    assert not {"ndp_mse", "ndp_stdout"} & server.outputs(job).keys()
     job.state["ndp_check"]["file"] = "../stdout.log"
     assert "ndp_mse" not in server.outputs(job)
     job.state["source"] = "import"

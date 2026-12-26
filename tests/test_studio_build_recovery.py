@@ -31,7 +31,7 @@ def test_checked_first_build_is_local_and_requires_no_agent(request):
     data = request.getfixturevalue("mock_team")
     _build(data)
     state = _at(data.job, "waiting")
-    assert "run" in state["prompt"]["actions"]
+    assert "recheck" in state["prompt"]["actions"]
     assert state["build_progress"]["calls"] == 0
     assert len(data.turns) == 2 and len(data.builds) == 1 and not data.commands
 
@@ -69,7 +69,7 @@ def test_repo_facts_then_abc_cycle_then_real_next_action(request):
     assert (info["reads"], info["reused"], info["facts"]) == (5, 3, 1)
     assert info["calls"] == 10 and info["builds"] == 2
     assert len(data.builds) == 2 and len(data.turns) == 12
-    assert not data.commands and "run" in completed["prompt"]["actions"]
+    assert not data.commands and "recheck" in completed["prompt"]["actions"]
 
 
 def test_stuck_across_files_never_rebuilds_same_recipe(request):
@@ -223,7 +223,7 @@ def test_reload_old_failed_task_retains_analysis_and_downloaded_base(request, tm
         assert not data.checks and not data.builds
         client.press("build")
         execution = client.state("waiting")
-        assert "run" in execution["prompt"]["actions"]
+        assert "recheck" in execution["prompt"]["actions"]
         assert execution["plan"]["selected_experiment_id"] == "B"
         assert len(data.turns) == baseline and data.extracts == 1 and not data.commands
         assert len(data.builds) == len(data.checks) == 1

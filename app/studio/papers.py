@@ -138,11 +138,7 @@ def offline_candidates(paper, text):
 
 
 def render(job, report):
-    out = job.workspace / "report"
-    out.mkdir(exist_ok=True)
-    reading.WorkbenchRenderer(job.state.get("source") == "pdf").render(
-        report=report, output_dir=out
-    )
+    reading.publish(job,report)
     save_json(job.workspace / "result.json", report.model_dump(mode="json"))
 
 
@@ -366,6 +362,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         paper=report, paper_text=text, output_dir=job.workspace / "report"
     )
     report = context.report
+    reading.publish(job,report)
     from . import repository
 
     _, checkout = repository.verify(
@@ -576,6 +573,7 @@ def review_file(job: Job, data: bytes):
         folder.mkdir(exist_ok=True)
         doc = plan.model_dump(mode="json")
         save_json(folder / "reproduction_plan.json", doc)
+        reading.publish(job,PaperReport(paper=PaperMetadata(title=plan.paper_title)),plan,job.state["experiment_notes"])
         job.log("复现计划", "已保存选定的计划，未启动实验", plan=doc)
     else:
         report = PaperReport.model_validate(raw)

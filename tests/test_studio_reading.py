@@ -110,7 +110,7 @@ def test_report_exports_use_same_counts_and_no_rank(tmp_path):
         assert "暂无可对照的参数条目" in s
         assert "排序分" not in s and "汇总依赖 0" not in s
         assert "参数对照结果：已提供" not in s
-        assert "代码来源" in s and all(d.name in s for d in deps)
+        assert "代码来源" in s and all(d.name not in s for d in deps)
 
 
 def test_data_only_when_verified_unique_and_never_replaces_existing(tmp_path):
@@ -188,7 +188,7 @@ def test_nested_manifests_are_evidence_not_environment_requirements(tmp_path):
     )
     for content in (text, (result / "report.md").read_text(encoding="utf8")):
         assert "未提取到具体依赖项" in content
-        assert "已定位 1 份环境清单" in content and manifest in content
+        assert "已定位 1 份环境清单" in content and manifest not in content
         assert "one-example-only" not in content and "0 项依赖" not in content
 
 

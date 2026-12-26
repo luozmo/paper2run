@@ -30,68 +30,30 @@ MAX_JSON = 5 * 1024 * 1024
 FILES = {
     "cover": "cover.png",
     "paper": "paper.pdf",
-    "events": "events.jsonl",
-    "original": "workspace/import.json",
-    "analysis": "workspace/result.json",
-    "discovery": "workspace/discovery.json",
-    "plan": "workspace/planning/reproduction_plan.json",
-    "spec": "workspace/planning/spec.json",
-    "environment": "workspace/environment/environment_plan.json",
-    "build": "workspace/environment/build.log",
-    "dockerfile": "workspace/environment/Dockerfile",
-    "result": "workspace/reproduction/result.json",
-    "ndp": "workspace/reproduction/ndp-check.json",
-    "measurements": "workspace/reproduction/fit.json",
-    "comparison": "workspace/reproduction/comparison.md",
-    "snapshot": "workspace/reproduction/reproduction.json",
-    "conclusion": "workspace/reproduction/reproduction_report.md",
-    "data": "workspace/reproduction/points.csv",
     "markdown": "workspace/report/report.md",
     "word": "workspace/report/report.docx",
 }
 
 
 def outputs(job):
-    directory = job.directory.resolve()
-    known = dict(FILES)
-    if job.state.get("trial") and job.state.get("source") == "pdf":
-        run = (job.state.get("result") or {}).get("experiment_run") or {}
-        # Only the sandbox's current run folder and fixed artifact names are exported.
-        folder = Path(run.get("output_dir") or ".")
-        runs = job.workspace / "reproduction" / "runs"
-        if (
-            folder.name == "outputs"
-            and folder.parent.parent == runs
-            and re.fullmatch(r"paper2run-[0-9a-f]{32}", folder.parent.name)
-        ):
-            known["ndp_stdout"] = folder.parent / "stdout.log"
-            known["ndp_stderr"] = folder.parent / "stderr.log"
-            filename = (job.state.get("ndp_check") or {}).get("file", "")
-            if re.fullmatch(r"(?:copy-\d{3}-)?test_mse_history\.npy", filename):
-                known["ndp_mse"] = folder / filename
-    for i in range(1, job.state.get("revision", 0) + 1):
-        known[f"revision-{i}"] = f"workspace/planning/revision-{i}.json"
-    if job.state["source"] == "dsh":
-        for index, raw in enumerate(
-            (job.state.get("result") or {}).get("report_paths", [])
-        ):
-            path = Path(raw)
-            path = path if path.is_absolute() else job.workspace / path
-            if (
-                path.resolve().is_relative_to(
-                    (job.workspace / "reproduction").resolve()
-                )
-                and path.suffix in {".md", ".json", ".docx", ".png", ".csv"}
-                and path.resolve()
-                not in {(directory / item).resolve() for item in known.values()}
-            ):
-                known[f"report-{index}"] = path
-    return {
-        name: directory / path
-        for name, path in known.items()
-        if (directory / path).resolve().is_relative_to(directory)
-        and (directory / path).is_file()
-    }
+    from .data_inputs import checksum
+    from .repository import task_file
+
+    known = {}
+    for key, path in FILES.items():
+        file = job.directory / path
+        if file.is_file() and file.resolve() == file.absolute():
+            known[key] = file
+    if "word" in known or "markdown" in known:
+        try:
+            receipt = json.loads(task_file(job, "report", "reader.json").read_bytes())
+            for key in ("word", "markdown"):
+                if key in known and checksum(known[key]) != receipt[known[key].name]:
+                    known.pop(key)
+        except (OSError, ValueError, KeyError, TypeError):
+            known.pop("word", None)
+            known.pop("markdown", None)
+    return known
 
 
 def import_record(job, body):
@@ -105,13 +67,82 @@ def import_record(job, body):
         raise ValueError("请使用 UTF-8 编码的有效 JSON 文件。") from None
 
 
-def save_dataset(job, prompt_id, data):
+def save_dataset(job, prompt_id, data, filename=""):
     with job.gate:
         prompt = job.state.get("prompt")
-        if not prompt or prompt["id"] != prompt_id or "run" not in prompt["actions"]:
+        if (
+            not prompt
+            or prompt["id"] != prompt_id
+            or "recheck" not in prompt["actions"]
+        ):
             raise Conflict("数据准备步骤已结束。")
         request = job.state.get("execution", {}).get("dataset")
-        if not request or request.get("source_url") or request.get("expected_files"):
+        check = job.state["execution"]["data_check"]
+        if check.get("state") in {"missing", "restricted"}:
+            from .catalog import unpack
+            from .input_scan import local_file
+            from .data_inputs import validate_file
+            import zipfile
+            import tempfile
+
+            names = check.get("files", [])
+            if not filename or not names:
+                raise ValueError("请提供实验所需的数据文件。")
+            try:
+                contents = (
+                    unpack(data)
+                    if filename.lower().endswith(".zip")
+                    else {filename.casefold(): data}
+                )
+            except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+                raise ValueError("压缩包无法读取。") from exc
+            receipt = json.loads(
+                (job.workspace / "planning/input-review.json").read_bytes()
+            )
+            paths = receipt["missing"]
+            targets = {}
+            for path in paths:
+                matches = [
+                    v
+                    for k, v in contents.items()
+                    if k == path.casefold() or k.endswith("/" + path.casefold())
+                ]
+                if (
+                    not matches
+                    and sum(Path(p).name == Path(path).name for p in paths) == 1
+                ):
+                    matches = [
+                        v
+                        for k, v in contents.items()
+                        if k.split("/")[-1] == Path(path).name.casefold()
+                    ]
+                if len(matches) > 1:
+                    raise ValueError("有多份同名文件，请核对数据版本。")
+                if matches:
+                    target = local_file(job.workspace, "provided/" + path)
+                    if not target or target.exists():
+                        raise Conflict("已有文件已保留，请仅补充缺少的材料。")
+                    targets[target] = matches[0]
+            if not targets:
+                raise ValueError("没有匹配的文件，请核对文件名。")
+            with tempfile.TemporaryDirectory(dir=job.workspace) as temp:
+                pending = {}
+                for index, (target, content) in enumerate(targets.items()):
+                    item = Path(temp) / str(index)
+                    item.write_bytes(content)
+                    validate_file(item)
+                    pending[target] = item
+                for target, item in pending.items():
+                    target.parent.mkdir(exist_ok=True, parents=True)
+                    item.rename(target)
+            job.update(provided_data={"count": len(targets)})
+            return
+        if (
+            check.get("state") != "single"
+            or not request
+            or request.get("source_url")
+            or request.get("expected_files")
+        ):
             raise ValueError("此操作仅适用于一个本地数据文件。")
         root = (job.workspace / "dataset").resolve()
         dest = (job.workspace / request["target_relative_path"]).resolve()
@@ -125,7 +156,7 @@ def save_dataset(job, prompt_id, data):
         if request.get("expected_sha256") and checksum != request["expected_sha256"]:
             raise ValueError("文件校验值与计划不匹配，请核对数据版本。")
         root.mkdir(exist_ok=True)
-        if dest.exists() and not job.state.get("provided_data"):
+        if dest.exists() or not data:
             raise Conflict("目标位置已有数据，已保留原文件。")
         temp = root / (".incoming-" + prompt_id)
         temp.write_bytes(data)
@@ -279,23 +310,10 @@ class Handler(BaseHTTPRequestHandler):
                         ],
                     }
                 )
-            if re.fullmatch(
-                r"/api/evidence/batches/[0-9TZ.]+/[a-z0-9_-]+/[0-9]+", path
-            ):
-                file = (
-                    self.server.evaluation
-                    / path.removeprefix("/api/evidence/")
-                    / "check.json"
-                )
-                return self.send_bytes(
-                    file.read_bytes(), "application/json", filename="check.json"
-                )
             if path in {"/api/setup", "/api/setup/check"}:
                 return self.respond(
                     self.server.setup.view(refresh=path.endswith("check"))
                 )
-            if path == "/api/evaluation":
-                return self.respond(self.server.benchmark())
             preview = re.fullmatch(r"/api/papers/([a-z0-9_-]+)", path)
             if preview:
                 paper = self.server.evaluation / "papers" / (preview[1] + ".pdf")
@@ -309,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
                         )
                 return self.send_bytes(cache.read_bytes(), "image/png")
             batch = re.fullmatch(
-                r"/api/jobs/([0-9a-f]{16})/series/([0-9a-f]{16})(?:/(csv|report|evidence|json))?",
+                r"/api/jobs/([0-9a-f]{16})/series/([0-9a-f]{16})(?:/(csv|report))?",
                 path,
             )
             if batch:
@@ -328,7 +346,9 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot["recovery"] = problem
                     if eligible(snapshot):
                         snapshot["series"] = self.server.series.list(job)
-                    return self.respond({**snapshot, "files": list(files)})
+                    from .reader import display
+
+                    return self.respond({**display(snapshot), "files": list(files)})
                 if match[2] == "diagnostics":
                     return self.send_bytes(
                         recovery.export(job),
@@ -493,7 +513,14 @@ class Handler(BaseHTTPRequestHandler):
             r"/api/jobs/([0-9a-f]{16})/dataset/([0-9a-f]{32})", path
         ):
             job = jobs.jobs[item[1]]
-            save_dataset(job, item[2], self.body(64 * 1024 * 1024))
+            from urllib.parse import unquote
+
+            save_dataset(
+                job,
+                item[2],
+                self.body(64 * 1024 * 1024),
+                unquote(self.headers.get("X-Data-Name", "")),
+            )
         elif path.startswith("/api/sample/"):
             key = path.rsplit("/", 1)[1]
             if not re.fullmatch("[a-z0-9_-]+", key):
@@ -547,7 +574,9 @@ class Handler(BaseHTTPRequestHandler):
                         ),
                     )
                 elif source == "import":
-                    original = outputs(job)["original"]
+                    original = job.workspace / "import.json"
+                    if original.resolve() != original.absolute():
+                        raise ValueError("导入文件位置异常。")
                     job = jobs.start(
                         "import",
                         "读取记录",

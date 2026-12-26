@@ -66,7 +66,8 @@ def test_restart_keeps_original_state(tmp_path):
                 )
                 assert wait(new, "finished")["plan"]["selected_experiment_id"] == "D"
                 assert first.snapshot() == stopped
-                assert client.get(f"/api/jobs/{key}/files/original").content == data
+                assert client.get(f"/api/jobs/{key}/files/original").status_code == 404
+                assert (first.workspace / "import.json").read_bytes() == data
         finally:
             server.shutdown()
             thread.join()
@@ -98,7 +99,10 @@ def test_local_data_after_review_only(tmp_path):
         "dsh",
         "test",
         lambda j: j.ask(
-            "实验执行", "准备数据", ["run"], execution={"dataset": request}
+            "实验执行",
+            "准备数据",
+            ["recheck"],
+            execution={"dataset": request, "data_check": {"state": "single"}},
         ),
     )
     token = wait(job, "waiting")["prompt"]["id"]
@@ -116,7 +120,7 @@ def test_local_data_after_review_only(tmp_path):
     dest.unlink()
     save_dataset(job, token, content)
     assert dest.read_bytes() == content and job.snapshot()["status"] == "waiting"
-    job.decide({"action": "run", "prompt": token})
+    job.decide({"action": "recheck", "prompt": token})
     wait(job, "finished")
     with pytest.raises(Conflict):
         save_dataset(job, token, content)

@@ -150,7 +150,8 @@ def generated_task(base):
     )
     (repo / "train.py").write_text(
         "from statistics import mean\n"
-        "xs = [-2,-1,0,1,2]\nys = [-5,-2,1,4,7]\n"
+        'from pathlib import Path\nPath("values.txt").write_text("-2,-1,0,1,2")\n'
+        'xs = list(map(int,Path("values.txt").read_text().split(",")))\nys = [-5,-2,1,4,7]\n'
         "m = sum(x*(y-mean(ys)) for x,y in zip(xs,ys))/sum(x*x for x in xs)\n"
         "b = mean(ys)-m*mean(xs)\n"
         "print('test slope =', m)\nprint('intercept =', b)\n",

@@ -87,9 +87,9 @@ def scan_data(repo: Path | None, mode):
         return {"state": "unknown", "label": "尚未检查本地仓库", "files": []}
     if not names:
         label = {
-            "repository": "计划由仓库提供，未列出具体文件",
-            "download": "计划联网获取，尚未下载",
-            "local": "需核对本地数据，未指定文件名",
+            "repository": "确认实验后检查仓库数据",
+            "download": "确认实验后核对公开来源",
+            "local": "确认实验后核对数据来源",
         }
         return {
             "state": "unknown",
@@ -158,7 +158,7 @@ def overview(plan: ReproductionPlan, repo: Path | None = None) -> dict:
             scans[key] = scan_data(repo, mode)
         result[getattr(option, "candidate_id", "default")] = {
             "group": group,
-            "question": question,
+            "question": "",
             "metric_help": metric,
             "data": scans[key],
         }

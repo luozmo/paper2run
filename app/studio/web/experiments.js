@@ -6,24 +6,9 @@ function options(j) {
     ? p.experiment_candidates
     : [{ ...p, candidate_id: "default" }];
 }
-const sourceName = {
-  local: "本地文件",
-  download: "联网下载",
-  repository: "由仓库提供",
-};
-function describe(j, c) {
-  const p = j.plan;
-  const meta = j.experiment_notes?.[c.candidate_id] || {};
-  const data =
-    c.dataset_plan ?? (c.dataset === p.dataset ? p.dataset_plan : null);
-  const metric = c.metric || {};
-  const source = (metric.evidence || [])
-    .map((e) =>
-      [e.page ? "第 " + e.page + " 页" : "", e.locator, e.quote]
-        .filter(Boolean)
-        .join(" · "),
-    )
-    .join("\n");
+function describe(j,c){
+  const meta=j.experiment_notes?.[c.candidate_id]||{};
+  const metric=c.metric||{};
   const goal = [
     metric.name,
     metric.paper_value_text ?? metric.paper_value,
@@ -33,17 +18,14 @@ function describe(j, c) {
     .join(" ");
   return {
     group: meta.group || "实验方案",
-    question: meta.question || "核对所选实验的论文指标",
+    question: meta.task || "材料未说明具体任务",
     goal,
-    source,
+    source:meta.location,
+    difference:meta.difference,
     dataset: c.dataset || "计划未指定",
-    config: [c.model, c.configuration].filter(Boolean).join(" · "),
-    data: meta.data?.label || sourceName[data?.mode] || "待核对",
-    metric: meta.metric_help,
-    files: meta.data?.files || [],
-    missing: meta.data?.missing || [],
-    requirements: [...(c.risks || []), ...(p.requires_human_approval || [])],
-    reason: c.recommendation_reason || p.selection_reason,
+
+    data: meta.data?.label || "确认实验后核对数据",
+    metric:meta.meaning||meta.metric_help,
   };
 }
 function rows(pairs) {
@@ -54,7 +36,7 @@ function rows(pairs) {
 }
 function item(j, c, checked, count) {
   const x = describe(j, c);
-  const subject = [c.dataset, c.model].filter(Boolean).join(" · ");
+  const subject = [c.dataset].filter(Boolean).join(" · ");
   return `<div class="experiment-row">
  <label class="experiment-pick"><input type="radio" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
   <span><strong>${esc(c.experiment_name)}</strong>
@@ -67,7 +49,8 @@ function item(j, c, checked, count) {
         ["验证内容", x.question],
         ["数据", x.dataset],
         ["文件核对", x.data],
-        ["模型与配置", x.config],
+        ["选择理由",x.difference],
+        ["指标含义",x.metric],
         ["依据", x.source],
         [
           "结果比较",
@@ -76,13 +59,6 @@ function item(j, c, checked, count) {
             : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
         ],
       ])}
-      <details class="technical"><summary>计划依据与技术细节 ${icon("chevron-down")}</summary>
-      ${rows([
-        ["方案依据", x.reason],
-        ["仓库文件", x.files.join("\n")],
-        ["未找到", x.missing.join("\n")],
-        ["待核实条件", x.requirements.join("\n")],
-      ])}</details>
     </details>
     ${count > 1 ? `<label class="compare-check"><input type="checkbox" name="compare" value="${esc(c.candidate_id)}" aria-label="比较 ${esc(c.experiment_name)}">对比</label>` : ""}
   </div>
@@ -129,12 +105,6 @@ export function experimentChoices(j, btn) {
    )
    .join("")}
  <p class="empty" id="no-experiment" hidden>没有匹配的实验，请调整搜索条件。</p></div>
- <details class="plan-method"><summary>计划与判据 ${icon("chevron-down")}</summary>
- ${rows([
-   ["容差依据", p.tolerance_reason],
-   ["成功条件", p.success_definition],
-   ["计划步骤", p.steps.map((s) => s.goal).join("\n")],
- ])}</details>
  <div class="experiment-decision">
  <div id="comparison-bar" hidden><span></span><button class="link" type="button" id="compare-now">并排对比 ${icon("arrow-right")}</button><button type="button" id="clear-comparison" class="link">清空</button></div>
  <div class="spread"><div><div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div><small>${esc(effect)}</small></div>
@@ -253,10 +223,10 @@ export function bindExperiments(j) {
       ["实验", "name"],
       ["验证问题", "question"],
       ["数据", "dataset"],
-      ["模型与配置", "config"],
+      ["选择理由", "difference"],
       ["论文目标", "goal"],
       ["衡量方式", "metric"],
-      ["本地数据", "data"],
+      ["数据准备", "data"],
     ];
     dialog.innerHTML = `<div class="spread"><h2 id="dialog-title">对比实验</h2><button class="tool" data-click="close" aria-label="关闭">${icon("x")}</button></div>
    <div class="experiment-matrix">${fields.map(([label, key]) => `<b>${label}</b>${data.map((d) => `<div>${esc(d[key] || "计划未说明")}</div>`).join("")}`).join("")}

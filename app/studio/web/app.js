@@ -268,8 +268,11 @@ function upload(input, kind) {
     if (input.size > 64 * 1024 * 1024)
       return notify("数据文件不能超过 64 MB。");
     return perform(async () => {
-      await api(file.dataset.destination, input);
-      await route(true);
+      const selected = [...file.files];
+      for (const entry of selected) {
+        await api(file.dataset.destination,entry,{"X-Data-Name":encodeURIComponent(entry.name)});
+      }
+      await decide("recheck");
     });
   }
   if (kind === "import" && input.size > 5242880)
@@ -287,8 +290,8 @@ document.addEventListener("click", (e) => {
   if (action === "restore") {
     return popup(
       "接续旧任务",
-      `<p class="question">选择原工作台所在的文件夹（包含 Start.cmd）。只列出已保存、尚未进入执行的论文任务。</p>
-      <p class="sub">原任务不会更改。请只选择自己信任的工作台。</p>
+      `<p class="question">选择包含 Start.cmd 的原工作台文件夹。可接续已保存的任务，也可从等待执行确认的第 4 步继续。</p>
+      <p class="sub">请只选择自己信任的工作台。复制后请在新版中继续，避免两个窗口同时运行同一实验。</p>
       <div class="actions"><button class="secondary" data-click="close">取消</button><button class="primary" data-click="restore-choose">${icon("folder-open")}选择旧版目录</button></div>`,
     );
   }
@@ -301,6 +304,7 @@ document.addEventListener("click", (e) => {
         review: "实验选择",
         environment: "环境方案",
         build: "环境构建",
+        execution: "第 4 步 · 核对数据与运行",
       };
       popup(
         "选择要接续的任务",
@@ -379,6 +383,7 @@ document.addEventListener("click", (e) => {
       await route();
     });
   if (action === "package") {
+    file.multiple = false;
     file.accept = ".exe";
     file.dataset.kind = "package";
     file.dataset.target = el.dataset.target;
@@ -388,6 +393,7 @@ document.addEventListener("click", (e) => {
   }
   if (action === "dataset") {
     file.accept = "";
+    file.multiple = !job.execution.data_check.can_upload;
     file.dataset.kind = "dataset";
     file.dataset.destination = "jobs/" + job.id + "/dataset/" + job.prompt.id;
     file.value = "";
@@ -395,6 +401,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (action === "pdf" || action === "import") {
+    file.multiple = false;
     file.accept = action === "pdf" ? ".pdf" : ".json";
     file.dataset.kind = action;
     file.value = "";

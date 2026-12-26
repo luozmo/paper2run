@@ -232,13 +232,13 @@ def test_resume_same_task_after_restart(fake_resume, tmp_path, checkpoint):
         assert len(data.turns) == 2 and not data.checks and not data.builds
         session.press("build")
         current = session.state("waiting")
-        assert (
-            current["execution"]["dataset"]["target_relative_path"] == "dataset/B.csv"
-        )
+        assert current["execution"]["data_check"]["filename"] == "B.csv"
         assert len(data.checks) == len(data.builds) == 1
         assert not data.commands
         url = session.url + "/dataset/" + current["prompt"]["id"]
         http.post(url, content=b"value\n2\n").raise_for_status()
+        session.press("recheck")
+        before = session.state("waiting")
         assert not data.commands
         session.press("run")
         end = session.state("finished")
@@ -255,7 +255,8 @@ def test_resume_same_task_after_restart(fake_resume, tmp_path, checkpoint):
             ).status_code
             == 409
         )
-        assert http.get(session.url + "/files/result").json() == end["result"]
+        assert http.get(session.url + "/files/result").status_code == 404
+        assert (session.job.workspace / "reproduction/result.json").is_file()
         (tmp_path / "resume-trace.json").write_text(
             json.dumps(
                 {
@@ -311,13 +312,16 @@ def test_execution_checkpoint_does_not_repeat_build(fake_resume, tmp_path, scena
         session.press("build")
         before = session.state("waiting")
         assert (
-            before["checkpoint"] == "execution" and "run" in before["prompt"]["actions"]
+            before["checkpoint"] == "execution"
+            and "run" not in before["prompt"]["actions"]
         )
         assert len(data.checks) == len(data.builds) == 1 and not data.commands
-        assert not data.inspected
+        assert len(data.inspected) == int(data.runner)
         turns = list(data.turns)
         url = session.url + "/dataset/" + before["prompt"]["id"]
         http.post(url, content=b"value\n2\n").raise_for_status()
+        session.press("recheck")
+        before = session.state("waiting")
         if scenario != "interrupted":
             session.press("finish")
             assert session.state("finished")["checkpoint"] == "execution"
@@ -328,6 +332,7 @@ def test_execution_checkpoint_does_not_repeat_build(fake_resume, tmp_path, scena
         opened = session.state(
             "interrupted" if scenario == "interrupted" else "finished"
         )
+        data.inspected.clear()
         if scenario.startswith("changed"):
             path = (
                 session.job.workspace
@@ -352,7 +357,7 @@ def test_execution_checkpoint_does_not_repeat_build(fake_resume, tmp_path, scena
             assert "run" in active["prompt"]["actions"]
             assert not data.commands and not data.inspected and data.turns == turns
             if data.runner:
-                assert "付费" in active["prompt"]["text"]
+                assert "收费" in active["prompt"]["text"]
             assert (
                 session.job.workspace / "dataset/B.csv"
             ).read_bytes() == b"value\n2\n"

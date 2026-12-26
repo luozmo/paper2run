@@ -23,8 +23,10 @@ const labels = {
   environment: "生成环境配置",
   repair: "授权模型修复",
   build: "确认构建",
-  run: "确认执行",
-  finish: "保存并结束",
+  run: "开始实验",
+  recheck: "重新核对数据",
+  diagnose: "使用模型诊断（可能收费）",
+  finish: "保存进度",
   answer: "提交回答",
   choose: "获取并检查仓库",
 };
@@ -133,11 +135,11 @@ function review(j) {
         (
           c,
         ) => `<label class="option"><input type="radio" name="candidate" value="${esc(c.index)}">
-    <span><strong>${esc(c.args.join(" "))}</strong><small>目录　${esc(c.folder)}</small>${c.chain ? `<small>${esc(c.chain)}</small>` : ""}</span></label>`,
+    <span><strong>${esc("入口 "+(Number(c.index)+1))}</strong><small>实验文件 ${esc(c.name)}</small></span></label>`,
       )
       .join("")}</div>
     <div class="actions">${btn("entry", "选择此入口")}${btn("skip_entry", "跳过实验命令", "secondary")}</div>`;
-  const ex = p.actions.includes("run") ? j.execution : null;
+  const ex = p.actions.includes("recheck") ? j.execution : null;
   const building = p.actions.includes("build");
   const heading = building
     ? "核对构建方案"
@@ -156,59 +158,21 @@ function review(j) {
        ])
      : ""
  }
- ${building && j.build_conditions?.length ? note(j.build_conditions.join(" · "), "warn") : ""}
- ${building ? detail("构建内容", raw(j.dockerfile), true) : ""}
- ${
-   ex
-     ? facts([
-         ["工作目录", ex.subdir],
-         ["数据集", ex.dataset?.name || j.plan?.dataset || "无需单独准备"],
-         ["文件核对", ex.data_check?.label],
-         [
-           "数据来源",
-           ex.dataset
-             ? ex.dataset.source_url ||
-               (ex.data_check?.state === "found"
-                 ? "确认后优先复用已核对的仓库文件"
-                 : "本地文件")
-             : null,
-         ],
-         [
-           "准备位置",
-           ex.dataset
-             ? "artifacts/studio/" +
-               j.id +
-               "/workspace/" +
-               ex.dataset.target_relative_path
-             : null,
-         ],
-         ["所需文件", ex.dataset?.expected_files?.join("、")],
-         ["启动检查", ex.smoke?.join("\n")],
-         ["前处理", ex.before?.map((cmd) => cmd.join(" ")).join("\n")],
-         ["命令", ex.command?.join(" ") || "未选定"],
-         ["后处理", ex.after?.map((cmd) => cmd.join(" ")).join("\n")],
-         ["超时", ex.timeout_seconds + " 秒"],
-       ]) +
-       note(
-         ex.runner
-           ? ex.warnings?.join(" ")
-           : "执行器未接入，本次仅准备数据，无法运行实验。",
-         "warn",
-       )
-     : ""
- }
- ${
-   ex?.dataset &&
-   !ex.dataset.source_url &&
-   !ex.dataset.expected_files?.length &&
-   p.actions.includes("run")
-     ? `<div class="row">
- <button class="secondary" data-click="dataset">${icon("folder-open")}${j.provided_data ? "更换文件" : "选择本地数据"}</button>
- <small>${j.provided_data ? esc(j.provided_data.bytes) + " 字节已保存" : "单文件 · 最大 64 MB"}</small></div>`
-     : ""
- }
+ ${ex ? facts([
+    ["已选实验",j.plan?.experiment_name],
+    ["数据集",ex.data_check?.name],
+    ["数据核对",ex.data_check?.label],
+    ["还缺",ex.data_check?.files?.join("、")],
+    ["版本",ex.data_check?.version],
+    ["运行设备",ex.runner ? (ex.device==="cpu"?"CPU":"可能使用 GPU"):null],
+    ["最长运行时间",ex.runner ? ex.timeout_seconds+" 秒":null],
+  ]) : ""}
+ ${ex?.data_check?.source ? external(ex.data_check.source,"查看数据发布页"):""}
+ ${ex?.data_check?.can_upload || ex?.data_check?.files?.length ? `<div class="row">
+ <button class="secondary" data-click="dataset">${icon("folder-open")}${ex.data_check.can_upload?"提供 "+esc(ex.data_check.filename):"提供已获准的文件或 ZIP 包"}</button>
+ <small>${j.provided_data?"已保存，重新核对后可继续":"每份最多 64 MB"}</small></div>`:""}
  ${p.actions.includes("answer") ? `<textarea id="reply" aria-label="回答" maxlength="3000" rows="4" placeholder="输入回答"></textarea>` : ""}
- <div class="actions">${p.actions.map((a) => btn(a, a === "run" && !ex?.runner ? "仅准备数据" : a === "run" && !ex?.command?.length ? "仅检查启动及数据" : labels[a], a === "finish" ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
+ <div class="actions">${p.actions.map((a) => btn(a, a==="finish" && p.actions.includes("diagnose") ? "保留结果，跳过诊断" : a === "run" && !ex?.runner ? "仅准备数据" : a === "run" && !ex?.has_experiment ? "仅检查启动及数据" : labels[a], a === "finish" || (a==="recheck" && ex?.data_check?.ready) ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
 }
 function metrics(r, imported) {
   const comparisons = r.verdict?.comparisons ?? [];
@@ -219,7 +183,7 @@ function metrics(r, imported) {
     .map((row) => {
       const o = row.observation,
         t = row.target;
-      const questionable = /(train|训练)/i.test(o?.raw_text ?? "");
+      const questionable = o?.training_value;
       return `<div class="values">
  <div class="spread"><h3>${esc(t?.name || o?.name)}</h3><b>${questionable ? "待核实" : compareStatus[row.status] || "未判定"}</b></div>
  <div class="numbers">${[
@@ -239,8 +203,8 @@ function metrics(r, imported) {
      t ? [num(t.paper_value), t.unit].filter(Boolean).join(" ") : null,
    ],
    ["论文依据", t?.evidence?.map((e) => e.locator).join(" · ")],
-   ["原始记录", o?.raw_text],
-   ["实测来源", o?.source?.locator],
+
+
    ["单位", o?.unit],
  ])}</div>`;
     })
@@ -262,7 +226,7 @@ function trialResults(j) {
     : success
       ? "训练已结束，未取得有效测试值"
       : "单轮试跑未完成";
-  const links = ["ndp", "ndp_mse", "ndp_stdout", "ndp_stderr"]
+  const links = []
     .filter((key) => j.files.includes(key))
     .map(
       (key) =>
@@ -288,7 +252,7 @@ function trialResults(j) {
     ${note("单轮试跑只验证训练和测试流程，不判定是否达标。")}
     ${facts([
       ["数据集", "490 条训练曲线，10 条测试曲线"],
-      ["实测来源", measured ? check.file : null],
+
       ["论文参考", "MSE 0.0209 ± 0.0012（均值 ± 标准误）"],
       [
         "测试取点",
@@ -298,15 +262,15 @@ function trialResults(j) {
     ${detail(
       "运行详情",
       facts([
-        ["命令", run?.command?.join(" ")],
-        ["仓库版本", j.commit],
+
+        ["仓库版本", j.commit?.slice(0,12)],
         ["指标原值", measured ? String(check.mse) : null],
       ]) +
         r.stages
           .filter((s) => ["smoke_test", "experiment"].includes(s.stage))
           .map(
             (s) =>
-              `<div class="stage"><strong>${s.stage === "smoke_test" ? "启动检查" : "实验执行"}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`,
+              `<div class="stage"><strong>${s.stage === "smoke_test" ? "启动检查" : "实验执行"}</strong><span>${stageStatus[s.status]}</span></div>`,
           )
           .join(""),
     )}
@@ -327,7 +291,7 @@ function results(j) {
       v.comparisons.some(
         (c) =>
           !c.observation ||
-          /(train|训练)/i.test(c.observation.raw_text) ||
+          c.observation.training_value ||
           (c.target?.unit || "") !== (c.observation.unit || ""),
       ));
   const heading =
@@ -352,30 +316,20 @@ function results(j) {
   return `<div class="outcome"><div class="row"><h2>${heading}</h2>
  <p>${j.plan?.selected_experiment_id ? esc(j.plan.selected_experiment_id) + " · " : ""}${esc(r.experiment_name)} · ${run ? stageStatus[run.status] : "未记录实验运行"}${run?.exit_code != null ? ` · 退出码 ${run.exit_code}` : ""}${j.plan ? ` · 容差 ${percent(j.plan.tolerance_relative)}` : ""}</p>
  ${note(run?.error_summary, "warn")}${note(j.needs_human, "warn")}${note(missing ? "模块未接入：" + missing : "", "warn")}
- ${note(r.warnings?.join(" "), "warn")}${v ? detail("后台原始判定", note(v.summary)) : ""}
+
  </div>
  ${j.ndp_check ? note(j.ndp_check.issue || "第 " + j.ndp_check.epochs + " 轮测试 MSE 为 " + num(j.ndp_check.mse) + "。" + j.ndp_check.note, "warn") : ""}
  ${metrics(r, j.source === "import")}
- ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`).join(""), !v || !!failure)}
+ ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span></div>`).join(""), !v || !!failure)}
  `;
 }
 function report(j) {
-  if (j.analysis && j.files.includes("markdown")) return localReport(j);
-  const i = j.inspection;
+  if (j.execution_failure) return `<h2>实验未完成</h2><p>已保留计划、环境和运行记录。请核对数据后再试。</p>${note(j.diagnosis)}`;
+  if (j.files.includes("markdown")) return localReport(j);
+
   return `<h2>${j.plan ? "复现计划已保存" : j.analysis ? "分析报告已生成" : "本轮处理已结束"}</h2>
  ${j.repository ? external(j.repository, j.repository) : ""}${j.commit ? detail("仓库版本", raw(j.commit)) : ""}
- ${
-   i
-     ? detail(
-         "仓库检查详情",
-         facts([
-           ["依赖项", i.dependencies],
-           ["入口文件", i.entries.join("\n")],
-           ["提示", i.warnings.join("\n")],
-         ]),
-       )
-     : ""
- }
+
  ${
    j.plan
      ? facts([
@@ -385,7 +339,7 @@ function report(j) {
        ])
      : ""
  }
- ${i?.commands.length ? detail("候选命令 · " + i.commands.length + " 条，未执行", raw(i.commands.join("\n\n"))) : ""}${!i ? note(j.events.at(-1)?.text) : ""}${note(j.needs_human, "warn")}
+
  ${
    j.analysis
      ? `<div class="actions">${["word", "markdown"]
@@ -403,7 +357,7 @@ function pipeline(j) {
   const steps = ["论文分析", "复现计划", "环境准备", "实验运行", "结果对比"];
   const i = j.result
     ? 4
-    : /执行|数据准备|冒烟/.test(j.stage)
+    : j.checkpoint==="execution" || /执行|数据准备|冒烟/.test(j.stage)
       ? 3
       : /环境/.test(j.stage) || j.checkpoint === "build"
         ? 2
@@ -422,7 +376,7 @@ function nextStep(j, setup) {
     environment: "准备实验环境",
     review: "继续确认计划",
     build: "检查环境并查看构建方案",
-    execution: "核对实验并继续",
+    execution: "重新核对数据并继续",
   }[key];
   const required =
     setup &&
@@ -442,7 +396,7 @@ function nextStep(j, setup) {
  ${j.sample === "ndp" && j.reference && key === "analysis" ? `<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>` : ""}
  ${required ? `<a class="${j.sample === "ndp" && key === "analysis" ? "secondary" : "primary"}" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}连接模型服务</a><span class="muted">${key === "analysis" ? "下一步可生成复现计划" : label + "需要模型服务"}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
  ${!required && !j.trial && j.status === "error" && ["analysis", "review", "environment"].includes(key) ? `<a class="link" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}修改模型设置</a>` : ""}
- <a class="link" href="#/">稍后继续</a></div></section>`;
+</div></section>`;
 }
 export function jobPage(j, setup) {
   let body;

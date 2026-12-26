@@ -68,7 +68,17 @@ def endpoint(tmp_path, monkeypatch):
                     paper=PaperMetadata(title="Simulated paper")
                 ).model_dump_json()
                 if len(captured) == 2
-                else json.dumps(_plan())
+                else json.dumps(
+                    {
+                        "plan": _plan(),
+                        "reader_notes": {
+                            "B": {
+                                "task": "根据温度和湿度预测明天是否会下雨",
+                                "difference": "与第一项相比增加了湿度观测，检验它对预报的帮助",
+                            }
+                        },
+                    }
+                )
                 if len(captured) == 3
                 else json.dumps(
                     {
@@ -176,6 +186,8 @@ def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode):
             and state["plan"]["experiment_name"] == "A score"
         )
         assert len(calls) == 3
+        assert "大学生" in json.dumps(calls[2], ensure_ascii=False)
+        assert "预测明天" in state["experiment_notes"]["B"]["task"]
         assert all(packet["model"] == "example-test" for _, packet in calls)
         assert all(
             path

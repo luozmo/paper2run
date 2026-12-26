@@ -242,107 +242,117 @@ def coverage(inspection):
     return statement + "当前实验实际需要的依赖尚待核实。"
 
 
-def _replace(line, report, local):
-    inspection = report.repo_inspection
-    if line.startswith("本报告文档整理已有分析数据"):
-        return (
-            "已完成基础读取，尚未调用模型提取实验参数。"
-            if local
-            else "本地分析报告，尚未运行实验。"
-        )
-    if line.startswith("上游仓库可用状态"):
-        return "已获取并检查仓库。" if inspection else "尚未获取仓库。"
-    if line.startswith("已提供候选仓库"):
-        return (
-            f"共发现 {len(report.repo_candidates)} 个候选仓库。"
-            + coverage(inspection)
-            + (
-                f"论文提取了 {len(report.dependencies)} 项依赖。"
-                if report.dependencies
-                else ""
-            )
-        )
-    if line.startswith("仓库检查结果"):
-        return (
-            "下一步可生成复现计划，确认实验和数据条件。"
-            if inspection
-            else "下一步可选择代码仓库。"
-        )
-    if line.startswith("参数对照结果"):
-        count = (
-            len(report.experiment_comparison.items)
-            if report.experiment_comparison
-            else 0
-        )
-        return (
-            f"共有 {count} 条参数对照。"
-            if count
-            else (
-                "暂无可对照的参数条目。"
-                if inspection
-                else "未选仓库，暂不适用代码参数对照。"
-            )
-        )
-    if line.startswith("仓库可用状态"):
-        return "仓库来源由下方证据说明。"
-    if line.startswith("选中仓库"):
-        return (
-            "代码来源（公开仓库） " + report.selected_repo_url
-            if report.selected_repo_url
-            else "尚未选择代码仓库。"
-        )
-    if line.startswith("未提供仓库检查依赖"):
-        return "常规检查未提取到具体依赖项。"
-    if line.startswith("未提供汇总依赖"):
-        return "本次未提取论文中的依赖。" if local else "未提取到论文依赖。"
-    if line.startswith("未提供论文实验条件"):
-        return "本次未提取实验条件。" if local else "暂无已提取的论文实验条件。"
-    if line in ("汇总依赖", "仓库检查依赖"):
-        return "论文提取的依赖" if line == "汇总依赖" else "仓库声明的依赖"
-    if line.startswith("检查仓库：") and inspection:
-        return "检查范围 " + inspection.repo_url
-    if line.endswith("：未提供") and local:
-        return line.removesuffix("未提供") + "本次未提取"
-    return None
-
-
 class WorkbenchRenderer:
-    """Use team exports, adapting only generated display labels in the new files."""
+    """Produce both reader formats from the same bounded facts."""
 
     def __init__(self, local):
         self.local = local
 
-    def render(self, report, output_dir):
+    def render(
+        self, report, output_dir, *, plan=None, notes=None, result=None, data=None
+    ):
         from docx import Document
+        from .reader import plain
+        from app.reporting import _literal
 
-        from app.reporting import PaperReportRenderer, _literal
+        output_dir.mkdir(parents=True, exist_ok=True)
+        doc = Document()
+        lines = []
 
-        # Keep ranking evidence intact in result.json, omit internal scores in reader copies.
-        clean = report.model_copy(
-            update={
-                "repo_candidates": [
-                    c.model_copy(
-                        update={
-                            "notes": re.sub(r"^排序分\s+[^｜]*｜", "", c.notes or "")
-                            or None
-                        }
-                    )
-                    for c in report.repo_candidates
-                ]
-            }
+        def section(title, body):
+            doc.add_heading(title, level=2)
+            lines.extend(["## " + title, ""])
+            for text in body:
+                if text:
+                    doc.add_paragraph(text)
+                    lines.extend([_literal(text), ""])
+
+        title = plain(report.paper.title, 320) or "论文分析"
+        doc.add_heading(title, level=1)
+        lines.extend(["# " + _literal(title), ""])
+        section(
+            "概览",
+            [
+                "已完成基础读取，尚未调用模型提取实验参数。"
+                if self.local
+                else "已整理论文信息。",
+                "代码来源 " + report.selected_repo_url
+                if report.selected_repo_url
+                and re.fullmatch(
+                    r"https://github.com/[\w.-]+/[\w.-]+", report.selected_repo_url
+                )
+                else "",
+                coverage(report.repo_inspection),
+                "暂无可对照的参数条目"
+                if not report.experiment_comparison
+                or not report.experiment_comparison.items
+                else "",
+            ],
         )
-        result = PaperReportRenderer().render(report=clean, output_dir=output_dir)
+        if plan:
+            item = (notes or {}).get(plan.selected_experiment_id or "default", {})
+            section(
+                "已选实验",
+                [
+                    plain(plan.experiment_name),
+                    plain(item.get("task")),
+                    plain(item.get("difference")),
+                    "论文目标 "
+                    + plain(plan.metric.name)
+                    + " "
+                    + str(plan.metric.paper_value)
+                    + " "
+                    + plain(plan.metric.unit),
+                    plain(item.get("meaning")),
+                    plain(item.get("location")),
+                ],
+            )
+        if data and data.get("license") in {"CC BY 4.0", "CC0 1.0"}:
+            section(
+                "数据来源",
+                [
+                    "UCI Machine Learning Repository " + plain(data.get("name")),
+                    plain(data.get("license")),
+                    plain(data.get("version")),
+                    plain(", ".join(data.get("authors", []))),
+                    "DOI " + str(data.get("doi", "")),
+                ],
+            )
+        if result:
+            section(
+                "本次测量",
+                [
+                    plain(o.name) + " " + str(o.value) + " " + plain(o.unit)
+                    for o in result.observations
+                ]
+                or ["没有取得可比较的测量值。"],
+            )
         md = output_dir / "report.md"
-        new_lines = []
-        for line in md.read_text(encoding="utf-8").splitlines():
-            label = _replace(line, report, self.local)
-            new_lines.append(_literal(label) if label else line)
-        md.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-        file = output_dir / "report.docx"
-        document = Document(file)
-        for paragraph in document.paragraphs:
-            label = _replace(paragraph.text, report, self.local)
-            if label:
-                paragraph.text = label
-        document.save(file)
-        return result
+        word = output_dir / "report.docx"
+        md.write_text("\n".join(lines), encoding="utf-8")
+        doc.save(word)
+        return [md, word]
+
+
+def publish(job, report, plan=None, notes=None, result=None):
+    import tempfile
+    from .jobs import save_json
+    from .data_inputs import checksum
+
+    folder = job.workspace / "report"
+    folder.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        paths = WorkbenchRenderer(job.state.get("source") == "pdf" and not plan).render(
+            report,
+            Path(tmp),
+            plan=plan,
+            notes=notes,
+            result=result,
+            data=(job.state.get("execution") or {}).get("data_check"),
+        )
+        for file in paths:
+            file.replace(folder / file.name)
+        save_json(
+            folder / "reader.json", {p.name: checksum(folder / p.name) for p in paths}
+        )
+    return [folder / p.name for p in paths]

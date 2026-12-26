@@ -95,7 +95,7 @@ def test_restore_only_chosen_task_and_leave_origin_intact(
         assert session.state("waiting")["checkpoint"] == "build"
         assert not data.builds and not data.checks
         session.press("build")
-        assert "run" in session.state("waiting")["prompt"]["actions"]
+        assert "recheck" in session.state("waiting")["prompt"]["actions"]
         session.press("finish")
         current = session.state("finished")
         assert len(data.turns) == calls
@@ -183,7 +183,7 @@ def test_restore_checks_copy_and_missing_files(request, tmp_path, monkeypatch, i
         assert reply.json() == {"id": key, "copied": True}
         client = ClientJob(http, jobs, key, data.trace)
         old = client.state("error")
-        assert old["folder"] == repo.name
+        assert client.job.snapshot()["folder"] == repo.name
         client.resume(old)
         if issue == "no_environment":
             stopped = client.state("error")

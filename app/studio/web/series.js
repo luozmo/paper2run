@@ -129,7 +129,7 @@ function results(j, r, d) {
     <div class="actions">${[
       ["csv", "逐轮数据 CSV"],
       ["report", "离线报告"],
-      ["evidence", "完整证据包 ZIP"],
+
     ]
       .map(
         ([type, name]) =>

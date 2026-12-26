@@ -152,6 +152,9 @@ def test_pause_resume_http(monkeypatch, ready):
                 assert post("prepare", batch=key).status_code == 409
                 for kind in series.FILES:
                     response = client.get(url + "/" + kind)
+                    if kind in ("json", "evidence"):
+                        assert response.status_code == 404
+                        continue
                     assert (
                         response.status_code == 200
                         and "attachment" in response.headers["Content-Disposition"]

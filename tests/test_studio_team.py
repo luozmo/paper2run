@@ -245,6 +245,7 @@ def test_change_candidate_and_confirm_once(mock_team):
     assert spec["metric_targets"][0]["name"] == "score-B"
     assert details["runner"] == data.runner
     _provide_data(job)
+    _reply(job, "recheck")
     _reply(job, "run")
     end = _at(job, "finished")
     assert end["result"]["dataset"]["status"] == "available"
@@ -341,10 +342,10 @@ def test_no_docker_keeps_environment(mock_team):
 
 def test_missing_dataset_blocks_execution(mock_team):
     _build(mock_team)
-    _reply(mock_team.job, "run")
-    result = _at(mock_team.job, "finished")["result"]
-    assert result["status"] == "failed"
-    assert result["dataset"]["status"] == "failed"
+    blocked = _at(mock_team.job, "waiting")
+    assert "run" not in blocked["prompt"]["actions"]
+    with pytest.raises(ValueError):
+        mock_team.job.decide({"action": "run", "prompt": blocked["prompt"]["id"]})
     assert not mock_team.commands
 
 
@@ -371,7 +372,9 @@ def test_metric_branch_obeys_tolerance_and_missing_evidence(mock_team, log):
     data = mock_team
     data.log = log
     _build(data)
+    _at(data.job, "waiting")
     _provide_data(data.job)
+    _reply(data.job, "recheck")
     _reply(data.job, "run")
     output = _at(data.job, "finished")["result"]
     if not data.metrics:
@@ -394,7 +397,14 @@ def test_failed_smoke_never_runs_experiment(mock_team):
     _build(data)
     _provide_data(data.job)
     _reply(data.job, "run")
-    output = _at(data.job, "finished")["result"]
+    if data.runner:
+        _reply(data.job, "finish")
+        assert len(data.turns) == 2
+        output = json.loads(
+            (data.job.workspace / "reproduction/result.json").read_bytes()
+        )
+    else:
+        output = _at(data.job, "finished")["result"]
     assert output["experiment_run"] is None
     assert output["verdict"] is None
     if data.runner:
@@ -476,30 +486,25 @@ def test_ui_http_plan_and_download(mock_team, monkeypatch, tmp_path):
                 press("build")
                 _at(current, "waiting")
                 _provide_data(current)
+                press("recheck")
                 press("run")
                 _at(current, "finished")
                 state = client.get(api).raise_for_status().json()
-                assert set(state["files"]) >= {
-                    "word",
-                    "markdown",
+                assert set(state["files"]) >= {"word", "markdown"}
+                for key in (
                     "plan",
                     "spec",
                     "result",
-                }
+                    "snapshot",
+                    "comparison",
+                    "conclusion",
+                    "dockerfile",
+                    "build",
+                ):
+                    assert client.get(api + "/files/" + key).status_code == 404
+                assert current.state["plan"]["selected_experiment_id"] == "B"
                 if data.metrics:
-                    assert set(state["files"]) >= {
-                        "comparison",
-                        "conclusion",
-                        "snapshot",
-                    }
-                    assert "0.795" in client.get(
-                        api + "/files/comparison"
-                    ).content.decode("utf-8")
-                assert (
-                    client.get(api + "/files/plan").json()["selected_experiment_id"]
-                    == "B"
-                )
-                assert client.get(api + "/files/result").json() == state["result"]
+                    assert "0.795" in client.get(api + "/files/markdown").text
         finally:
             server.shutdown()
             thread.join(2)

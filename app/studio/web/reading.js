@@ -21,7 +21,6 @@ export function repositories(j, btn) {
     <span class="repo">
     <strong>${esc(url.replace("https://github.com/", ""))}</strong>
     <small><b>${esc(role)}</b> ${origin ? " · " + esc(origin) : ""}</small>
-    ${meta?.quote ? `<span class="quote">${esc(meta.quote)}</span>` : ""}
     <small>${j.cached?.[url] ? "已缓存 · " + esc(j.cached[url].slice(0, 8)) : "从 GitHub 获取代码"}</small></span>
     ${external(url, "查看")}</label>
     ${i === 0 ? `<div id="repo-confirm" class="actions">${btn("choose")}<span class="muted">只检查代码，不执行</span></div>` : ""}</div>`;
@@ -42,7 +41,7 @@ export function repositories(j, btn) {
   <button data-click="manual" class="secondary">${icon("plus")}指定仓库</button>
   ${j.prompt.actions.includes("search") ? btn("search", "联网搜索 GitHub", "secondary", "search") : ""}
   ${btn("finish", "仅生成分析报告", "secondary", "file-text")}</div>
-  ${j.excerpt ? `<details><summary>论文文本摘录${icon("chevron-down")}</summary><pre>${esc(j.excerpt)}</pre></details>` : ""}`;
+  `;
 }
 
 export function bindRepos() {

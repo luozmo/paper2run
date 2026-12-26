@@ -16,7 +16,7 @@ from pathlib import Path
 from .jobs import JOB_ID, Conflict, Job, Jobs, save_json
 from .provision.windows.detect import system_dir
 
-_PHASES = {"analysis", "review", "environment", "build"}
+_PHASES = {"analysis", "review", "environment", "build", "execution"}
 _PICKER = r"""
 Add-Type -AssemblyName System.Windows.Forms
 $picker = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -69,11 +69,26 @@ def _state(directory: Path):
         raise ValueError("没有有效的进度文件。")
     data = path.read_bytes()
     doc = json.loads(data)
+    # An execution confirmation is a stable checkpoint; a running job is not.
+    waiting = (
+        isinstance(doc, dict)
+        and doc.get("checkpoint") == "execution"
+        and doc.get("status") == "waiting"
+        and isinstance(doc.get("prompt"), dict)
+        and isinstance(doc["prompt"].get("actions"), list)
+        and set(doc["prompt"]["actions"])
+        <= {"run", "recheck", "prepare_data", "finish"}
+        and bool(set(doc["prompt"]["actions"]) & {"run", "recheck", "prepare_data"})
+        and isinstance(doc.get("execution"), dict)
+    )
     if (
         not isinstance(doc, dict)
         or doc.get("schema") != 1
         or doc.get("id") != directory.name
-        or doc.get("status") not in {"finished", "error", "interrupted", "stopped"}
+        or (
+            not waiting
+            and doc.get("status") not in {"finished", "error", "interrupted", "stopped"}
+        )
         or doc.get("source") not in {"pdf", "dsh"}
         or doc.get("checkpoint") not in _PHASES
         or doc.get("result")
@@ -86,8 +101,45 @@ def _state(directory: Path):
         or not isinstance(doc.get("checkout", {}), dict)
         or not isinstance(doc.get("events"), list)
     ):
-        raise ValueError("仅支持已完成仓库分析、尚未进入执行的已暂停任务。")
+        raise ValueError(
+            "请选择已保存或正在等待执行确认的任务。不能复制正在运行的实验。"
+        )
     return doc, hashlib.sha256(data).digest()
+
+
+def _rebind_execution(stage, state, source_repo, target):
+    """Validate the old receipt before changing the copy's sole read-only input."""
+    from app.reproduction import ReproductionPlan
+    from . import repository, team
+
+    job = Job(stage, state)
+    plan = ReproductionPlan.model_validate_json(
+        repository.task_file(job, "planning", "reproduction_plan.json").read_bytes()
+    )
+    spec = team._load_execution(job, plan, team.cli._build_image_tag(state["id"]))
+    if (
+        len(spec.mounts) != 1
+        or not spec.mounts[0].read_only
+        or spec.mounts[0].container_path != spec.workdir
+        or Path(spec.mounts[0].host_path) != source_repo
+        or repository.project_id(plan.repository_url)
+        != repository.project_id(state["repository"])
+    ):
+        raise ValueError("原实验的仓库挂载与授权记录不一致，未复制。")
+    path = repository.task_file(job, "planning", "spec.json")
+    spec.mounts[0].host_path = str(target / "repositories" / source_repo.name)
+    save_json(path, spec.model_dump(mode="json"))
+    state.update(
+        prior_spec_digest=state["spec_digest"],
+        spec_digest=hashlib.sha256(path.read_bytes()).hexdigest(),
+        status="finished",
+        error="",
+        blocker=None,
+        stage="数据核对",
+        execution=None,
+        provided_data=None,
+        needs_human=None,
+    )
 
 
 def _copy(source: Path, target: Path, folder: str):
@@ -208,6 +260,16 @@ class Restore:
                 raise Conflict("原任务进度有变动，请重新选择。")
             target = self.jobs.root / key
             if key in self.jobs.jobs:
+                existing = self.jobs.jobs[key].snapshot()
+                if existing.get("copy_origin") != str(source) or (
+                    state.get("spec_digest")
+                    and state["spec_digest"]
+                    not in (
+                        existing.get("prior_spec_digest"),
+                        existing.get("spec_digest"),
+                    )
+                ):
+                    raise Conflict("此编号已有其他版本的任务，请核对来源。")
                 return {"id": key, "copied": False}
             if target.exists() or self.jobs.root.is_relative_to(source):
                 raise Conflict("目标目录不可用，未覆盖已有任务。")
@@ -227,11 +289,14 @@ class Restore:
                 _, receipt = verify(Job(stage, state))
                 if receipt != original or verify(Job(source, state))[1] != original:
                     raise Conflict("复制期间仓库版本发生变化，未导入副本。")
+                if state["checkpoint"] == "execution":
+                    _rebind_execution(stage, state, repo, target)
                 state.update(
                     checkout=receipt,
                     folder=repo.name,
                     prompt=None,
                     restored=True,
+                    copy_origin=str(source),
                     version=state["version"] + 1,
                 )
                 save_json(stage / "state.json", state)
