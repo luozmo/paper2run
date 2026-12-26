@@ -104,16 +104,24 @@ async function perform(fn) {
   busy = true;
   const pressed = document.activeElement;
   const old = pressed?.innerHTML;
-  const show = pressed?.matches("button.primary, button[data-click=decide]");
+  const show = pressed?.matches("button.primary, button[data-click=decide],button[data-click=configure],button[data-click=check-setup]");
   if (show) {
     pressed.disabled = true;
-    pressed.textContent = "提交中…";
+    pressed.textContent = pressed.dataset.click==="configure"||pressed.dataset.click==="check-setup"?"正在检查…":"提交中…";
   }
   document.body.setAttribute("aria-busy", "true");
   try {
     await fn();
   } catch (e) {
-    if (modal.open) {
+    if (["configure","approve-setup","check-setup"].includes(pressed?.dataset.click) && location.hash.startsWith("#/settings")) {
+      modal.close()
+      await route()
+      const notice=document.createElement("div")
+      notice.className="note warn"
+      notice.setAttribute("role","alert")
+      notice.textContent=e.message
+      page.querySelector(".page-title")?.after(notice)
+    } else if (modal.open) {
       let warning = modal.querySelector(".error");
       if (!warning) {
         warning = document.createElement("p");

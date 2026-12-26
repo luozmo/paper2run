@@ -65,7 +65,7 @@ export async function permission(action) {
   const request = await api("setup/prepare", { action });
   popup(
     request.label,
-    `<p class="question">${esc(request.detail)}</p>
+    `<p class="question">${esc(request.detail)}</p><small>本次确认 2 分钟内有效。</small>
  <div class="actions"><button type="button" class="secondary" data-click="close">暂不处理</button><button type="button" class="primary" data-click="approve-setup" data-id="${esc(action)}" data-ticket="${esc(request.ticket)}">${icon("check")}确认${esc(request.label)}</button></div>`,
   );
 }

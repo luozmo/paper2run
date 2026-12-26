@@ -206,9 +206,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def request_check(self):
         host = self.headers.get("Host", "")
+        if host not in self.server.authorities:
+            return False
+        # A link opened from another application is a navigation to the public shell.
+        if (
+            self.command == "GET"
+            and urlsplit(self.path).path in {"/", "/index.html"}
+            and self.headers.get("Sec-Fetch-Mode") == "navigate"
+            and self.headers.get("Sec-Fetch-Dest") == "document"
+        ):
+            return True
         return (
-            host in self.server.authorities
-            and self.headers.get("Origin", "http://" + host) == "http://" + host
+            self.headers.get("Origin", "http://" + host) == "http://" + host
             and self.headers.get("Sec-Fetch-Site", "none") in {"same-origin", "none"}
             and (self.command == "GET" or self.headers.get("X-Paper2Run") == "studio")
         )

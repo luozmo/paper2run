@@ -305,15 +305,17 @@ class Setup:
                 raise Conflict("授权已失效，请重新核对操作。")
             previous, issued, location, binding = self.ticket[2:]
             self.ticket = None
+            if time.monotonic() - issued > 120:
+                raise Conflict("本次确认已超过 2 分钟，未执行操作。请重新核对后确认。")
             self.view(refresh=True)
+            if action in SYSTEM and self.current["system"].get("space_warning"):
+                raise Conflict(self.current["system"]["space_warning"]+"。未执行操作。")
             if (
-                time.monotonic() - issued > 120
-                or self.last.get("running")
+                self.last.get("running")
                 or action not in self.current["actions"]
                 or self.facts != previous
                 or binding != self._binding()
-                or (action in SYSTEM and self.current["system"].get("space_warning"))
-                or location != self.current["model"].get("install_location")
+                or (action == "install" and location != self.current["model"].get("install_location"))
             ):
                 raise Conflict("本机状态已变化，请重新检查。")
             if (
