@@ -59,6 +59,9 @@ const fileLabel = {
   dockerfile: "Dockerfile",
   result: "工作流结果",
   ndp: "NDP 单次运行核对",
+  ndp_mse: "测试误差 · NumPy",
+  ndp_stdout: "训练输出",
+  ndp_stderr: "批次与诊断日志",
   measurements: "计算明细",
   data: "原始观测值",
   markdown: "分析报告 · Markdown",
@@ -157,7 +160,7 @@ export function selected(j, id) {
    ["下载地址", mode?.source_url],
    ["配置", [c.model, c.configuration].filter(Boolean).join(" · ")],
    ["论文目标", targetText(c.metric)],
-   ["相对容差", percent(p.tolerance_relative)],
+   ["相对容差", j.trial ? "试跑不作达标判定" : percent(p.tolerance_relative)],
    ["来源位置", evidence],
  ])}</div>
  </div>${note(c.recommendation_reason || p.selection_reason)}
@@ -173,7 +176,8 @@ function plans(j) {
     list.find((c) => c.candidate_id === previous)?.candidate_id ||
     list[0].candidate_id;
   const editable = j.prompt.actions.includes("revise");
-  return `<div class="spread"><h2>选择实验</h2>${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
+  return `<div class="spread"><h2>${j.trial?"确认单轮试跑":"选择实验"}</h2>${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
+ ${j.trial ? note("预设计划 · 依据作者仓库与论文整理，不使用模型服务。") : ""}
  <div class="choices">${list
    .map(
      (c, i) => `<label class="option">
@@ -280,7 +284,32 @@ function metrics(r, imported) {
     })
     .join("");
 }
+function trialResults(j) {
+  const r = j.result;
+  const run = r.experiment_run;
+  const check = j.ndp_check;
+  const success = run?.status === "success" && run.exit_code === 0;
+  const measured = success && check?.epochs === 1 && Number.isFinite(check.mse) && check.mse >= 0;
+  const failure = r.stages.find(s => s.status === "failed");
+  const title = measured ? "单轮试跑完成" : success ? "训练已结束，未取得有效测试值" : "单轮试跑未完成";
+  const links = ["ndp", "ndp_mse", "ndp_stdout", "ndp_stderr"]
+    .filter(key => j.files.includes(key))
+    .map(key => `<a class="secondary" download href="/api/jobs/${j.id}/files/${key}">${icon("download")}${fileLabel[key]}</a>`).join("");
+  return `<div class="outcome"><h2>${title}</h2>
+    <p>一维正弦回归 · CPU · ${run ? stageStatus[run.status] : "实验未启动"}${run?.exit_code != null ? " · 退出码 "+run.exit_code : ""}</p></div>
+    ${measured ? `<div class="numbers trial-values"><div><small>测试集 MSE</small><strong>${num(check.mse)}</strong></div>
+    <div><small>训练轮数</small><strong>1</strong></div>
+    <div><small>容器用时</small><strong>${num(run.duration_seconds)} 秒</strong></div></div>`
+      : note(failure?.message || run?.error_summary || check?.issue || "没有有效的本次运行记录。", "warn")}
+    ${note("论文表 1 汇总了 5 次独立训练，每次 30 轮。本次只验证一轮训练与测试流程，不判定是否达标。")}
+    ${facts([["数据集","490 条训练曲线，10 条测试曲线"],["实测来源",measured?check.file:null],
+    ["论文参考","MSE 0.0209 ± 0.0012（均值 ± 标准误）"],["测试取点","仓库默认取 1 至 10 个点并包含首点，论文附录 G.1 规定随机取 10 个点。"]])}
+    ${detail("运行详情",facts([["命令",run?.command?.join(" ")],["仓库版本",j.commit],["指标原值",measured?String(check.mse):null]])+
+      r.stages.filter(s=>["smoke_test","experiment"].includes(s.stage)).map(s=>`<div class="stage"><strong>${s.stage==="smoke_test"?"启动检查":"实验执行"}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`).join(""))}
+    ${links?`<div class="actions">${links}</div>`:""}`;
+}
 function results(j) {
+  if (j.trial) return trialResults(j);
   const r = j.result,
     run = r.experiment_run,
     v = r.verdict;
@@ -298,7 +327,7 @@ function results(j) {
           (c.target?.unit || "") !== (c.observation.unit || ""),
       ));
   const heading =
-    j.ndp_check?.mse != null
+    j.ndp_check?.mse != null && run?.status === "success" && run?.exit_code === 0
       ? "已取得单次测试结果，论文结论待核对"
       : uncertain
         ? "暂时无法判断" +
@@ -390,7 +419,7 @@ function nextStep(j, setup) {
   }[key];
   const required =
     setup &&
-    (!setup.model.ready
+    (!j.trial && !setup.model.ready
       ? "需要连接模型服务"
       : ["build", "execution"].includes(key) && !setup.system.ready
         ? setup.system.message
@@ -404,7 +433,9 @@ function nextStep(j, setup) {
         ])}<small>以上为预先整理的论文信息，尚未执行实验。</small>`
       : "";
   return `<section class="setup-inline">${ref}
- <div class="actions">${required ? `<a class="primary" href="#/settings/${j.id}">${icon("sliders-horizontal")}准备${!setup.model.ready ? "模型服务" : "运行环境"}</a><span class="muted">${label} · ${esc(required)}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
+ <div class="actions">
+ ${j.sample==="ndp"&&j.reference&&key==="analysis"?`<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>`:""}
+ ${required ? `<a class="secondary" href="#/settings/${j.id}">${icon("sliders-horizontal")}准备${!j.trial&&!setup.model.ready ? "模型服务" : "运行环境"}</a><span class="muted">${j.trial?"":label+" · "}${esc(required)}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
  <a class="link" href="#/">稍后继续</a></div></section>`;
 }
 export function jobPage(j, setup) {

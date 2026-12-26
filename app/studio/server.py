@@ -51,6 +51,21 @@ FILES = {
 def outputs(job):
     directory = job.directory.resolve()
     known = dict(FILES)
+    if job.state.get("trial") and job.state.get("source") == "pdf":
+        run = (job.state.get("result") or {}).get("experiment_run") or {}
+        # Only the sandbox's current run folder and fixed artifact names are exported.
+        folder = Path(run.get("output_dir") or ".")
+        runs = job.workspace / "reproduction" / "runs"
+        if (
+            folder.name == "outputs"
+            and folder.parent.parent == runs
+            and re.fullmatch(r"paper2run-[0-9a-f]{32}", folder.parent.name)
+        ):
+            known["ndp_stdout"] = folder.parent / "stdout.log"
+            known["ndp_stderr"] = folder.parent / "stderr.log"
+            filename = (job.state.get("ndp_check") or {}).get("file", "")
+            if re.fullmatch(r"(?:copy-\d{3}-)?test_mse_history\.npy", filename):
+                known["ndp_mse"] = folder / filename
     for i in range(1, job.state.get("revision", 0) + 1):
         known[f"revision-{i}"] = f"workspace/planning/revision-{i}.json"
     if job.state["source"] == "dsh":
@@ -393,8 +408,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("请求无效。")
                 root = self.server.evaluation
                 setup = self.server.setup
+                if request.get("trial") is True or job.state.get("trial"):
+                    from . import ndp_trial
+
+                    if not ndp_trial.eligible(job.state):
+                        raise ValueError("此任务不支持固定示例试跑。")
+                    resume = ndp_trial.resume
+                else:
+                    resume = papers.resume
                 jobs.resume(
-                    job, request.get("version"), lambda j: papers.resume(j, root, setup)
+                    job, request.get("version"), lambda j: resume(j, root, setup)
                 )
             elif match[2] == "restart":
                 source = job.state["source"]

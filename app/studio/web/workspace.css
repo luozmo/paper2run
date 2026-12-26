@@ -312,3 +312,12 @@
 .storage-blocked {
   overflow-wrap: anywhere;
 }
+.trial-values {
+  padding: 22px 0;
+  border-block: 1px solid var(--line);
+}
+.trial-values strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+@media(max-width: 490px) {
+  .trial-values { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .trial-values>div:first-child { grid-column: 1 / -1; }
+}

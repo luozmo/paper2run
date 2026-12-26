@@ -342,7 +342,18 @@ def _reasoner(job, agent):
     return reason
 
 
-def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup=None):
+def _execute(
+    job,
+    agent,
+    context,
+    plan,
+    tag,
+    *,
+    env=None,
+    saved_spec=None,
+    setup=None,
+    trial_check=None,
+):
     available = capacity()
     human = _responder(job)
     args = (
@@ -357,6 +368,21 @@ def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup
     )
     modules = cli._build_reproduction_modules(**args)
     try:
+        if trial_check:
+            from .ndp_trial import COMMAND
+
+            modules = replace(
+                modules,
+                runner=cli.DockerSandboxRunner(
+                    workspace=job.workspace,
+                    repository_path=context.repository_path,
+                    docker_bin=_docker_path(setup),
+                    allow_gpu=False,
+                ),
+                metric_extractor=None,
+                evaluator=None,
+                report_renderer=None,
+            )
         # c94cf8f defaults to 10% unless the composition root passes a tolerance.
         # The shared workflow does not carry this value in its ExperimentSpec.
         if isinstance(
@@ -384,7 +410,16 @@ def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup
             )
             if not spec:
                 raise RuntimeError("当前版本未提供实验规格。")
-            if hasattr(cli, "_review_command"):
+            if trial_check:
+                spec.experiment_command = list(COMMAND)
+                spec.experiment_subdir = "."
+                spec.pipeline = None
+                spec.command_candidates = []
+                spec.candidate_pipelines = []
+                spec.candidate_subdirs = []
+                spec.warnings = []
+                spec.device = "cpu"
+            elif hasattr(cli, "_review_command"):
                 cli._review_command(
                     spec,
                     minimal=False,
@@ -424,11 +459,17 @@ def _execute(job, agent, context, plan, tag, *, env=None, saved_spec=None, setup
             question = "当前版本未接入实验执行器，继续仅准备数据并记录阶段状态。"
         elif not spec.experiment_command:
             question = "没有可执行的实验命令，继续仅准备数据和运行冒烟测试。"
-        if modules.runner:
+        if trial_check:
+            question = (
+                "运行作者的 1D Sines 实验，CPU 训练 1 轮。容器不联网，不调用模型。"
+            )
+        elif modules.runner:
             question += "失败诊断可能调用付费模型。请确认实验内容及费用。"
         decision = job.ask("实验执行", question, ["run", "finish"], execution=details)
         if decision["action"] == "finish":
             return
+        if trial_check:
+            trial_check()
         if saved_spec is not None and modules.runner:
             job.log("实验执行", "核对本地镜像 " + tag)
             _require_image(_docker_path(setup), tag)

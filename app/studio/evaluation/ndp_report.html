@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper2Run · NDP 正弦回归实测</title>
+<style>
+*{box-sizing:border-box;letter-spacing:0}
+body{margin:0;color:#182b2b;background:#fff;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+main,header{width:min(100% - 44px,990px);margin:auto}
+header,.row{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:12px}
+header{height:73px;border-bottom:1px solid #cbdad6;color:#0c5d48}
+header strong{font-size:21px}
+main{padding:26px 0 50px}
+h1{font-size:29px;line-height:1.3;margin:4px 0 10px}
+h2{font-size:19px;margin:0}p{margin:7px 0 14px}small,.caption,dt{font-size:13px;color:#526662}
+section{border-top:1px solid #d0dcd9;padding:22px 0}
+.summary{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin:24px 0}
+.summary strong{display:block;font-size:23px;font-weight:650;line-height:1.5}
+strong,table,output{font-variant-numeric:tabular-nums}
+.ten{color:#02664f}.original{color:#ae481f}.reference{color:#415277}
+a{color:#03654d;text-underline-offset:4px}
+select{font:inherit;padding:6px 10px;border:1px solid #bdcec9;background:white;color:#173731;border-radius:5px}
+canvas{width:100%;height:306px;display:block;cursor:crosshair}
+.legend{display:flex;gap:24px;flex-wrap:wrap;font-size:13px;margin:16px 0 0}
+.legend span:before{content:"";display:inline-block;width:20px;border-top:3px solid;vertical-align:middle;margin-right:6px}
+.legend .reference:before{border-top-style:dashed}
+.readout{background:#f1f7f5;padding:12px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 24px}
+.readout strong{font-weight:650}input{accent-color:#06614d;min-width:110px;flex:1}
+table{border-collapse:collapse;width:100%;margin:12px 0;text-align:right}
+th,td{border-bottom:1px solid #dde5e2;padding:10px 8px;font-size:14px}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:600;color:#405450}
+tr.selected,tbody tr:hover{background:#eef6f3}
+tfoot{font-weight:600}.scroll{overflow:auto}
+dl{display:grid;grid-template-columns:auto 1fr;gap:9px 18px;margin-bottom:0}dd{margin:0;overflow-wrap:anywhere}
+code{font-size:12px;word-break:break-all}
+@media(max-width:620px){.summary{grid-template-columns:1fr;gap:10px}.summary div{display:flex;align-items:center;justify-content:space-between;gap:8px}.summary strong{font-size:18px}header{height:auto;padding:12px 0}h1{font-size:24px}.legend{gap:6px 15px}canvas{height:245px}th,td{padding:8px 5px;font-size:12px}.readout{padding:8px 10px;gap:4px 14px}.readout input{flex-basis:65%}dl{gap:6px 12px}main,header{width:calc(100% - 32px)}}
+@media print{header{height:auto}main{padding:10px 0}section{break-inside:avoid}canvas{height:200px}select,input{display:none}}
+</style>
+</head>
+<body>
+<header><strong>Paper2Run</strong><span>Neural ODE Processes · ICLR 2021</span></header>
+<main>
+<h1>一维正弦回归实测</h1>
+<p>5 个随机种子，每组训练 30 轮。每轮使用同一组权重测试两次，分别保留作者仓库默认结果与固定 10 点结果。</p>
+<div class="summary">
+<div><span class="ten">固定 10 点 · 末轮 MSE</span><strong id="ten"></strong></div>
+<div><span class="original">仓库默认 · 末轮 MSE</span><strong id="original"></strong></div>
+<div><span class="reference">论文表 1 · 参考值</span><strong>0.02090 ± 0.00120</strong></div>
+</div>
+<p id="conclusion"></p>
+<section>
+<div class="row"><h2>测试误差随训练轮次的变化</h2><select id="seed" aria-label="选择随机种子"><option value="-1">五组均值</option></select></div>
+<div class="legend"><span class="ten">固定 10 点</span><span class="original">仓库默认</span><span class="reference">论文末轮均值</span></div>
+<canvas id="chart" role="img" aria-label="30 轮测试均方误差曲线，纵轴为对数刻度"></canvas>
+<div class="readout"><label for="epoch" id="position"></label><input id="epoch" type="range" min="1" max="30" value="30"><strong class="ten" id="tenValue"></strong><strong class="original" id="defaultValue"></strong></div>
+<p class="caption">均方误差（MSE）越低越好。纵轴按对数刻度显示，横轴为训练轮次。虚线表示论文末轮均值，未提供逐轮参考值。</p>
+</section>
+<section>
+<div class="row"><h2>各组末轮读数</h2><a href="epochs.csv" download>下载 150 轮记录</a></div>
+<div class="scroll"><table>
+<thead><tr><th>种子</th><th>固定 10 点</th><th>仓库默认</th><th>默认点数</th><th>用时（秒）</th></tr></thead>
+<tbody id="rows"></tbody><tfoot id="stats"></tfoot>
+</table></div>
+<p class="caption">± 后为五组末轮读数的样本标准误。容器耗时含启动、训练和两次评估。未将试跑计入这五组。</p>
+</section>
+<section>
+<h2>实验范围与证据</h2>
+<dl>
+<dt>训练设置</dt><dd>每组按作者代码生成 490 条训练曲线、10 条测试曲线，每条 100 个时间点。批量为 5，每轮 98 批。Python、NumPy 和 PyTorch 使用相同的组内种子。</dd>
+<dt>取点规则</dt><dd>仓库默认取 1 至 10 个点并包含首点。另按论文附录 G.1 从 100 个时间点中无放回抽取 10 个点，不强制首点。两种评估都在完整序列上计算 MSE。补测前后恢复随机状态，训练逻辑保留原样。</dd>
+<dt>可比性</dt><dd>本次使用 CPU、Python 3.8.20 和 PyTorch 1.8.1+cpu。论文未公布具体种子，硬件及依赖也有差异。结果只对应 NDP 的 Sine 任务，标准误不是通过阈值。</dd>
+<dt>来源</dt><dd><a href="https://arxiv.org/pdf/2103.12413v2#page=7">论文表 1</a> · <a id="repo">固定版作者仓库</a> · <a href="summary.json">运行汇总</a> · <a href="instrumentation.py" download>评估代码</a> · <a href="SHA256SUMS.txt">文件校验清单</a></dd>
+<dt>镜像</dt><dd><code id="image"></code></dd>
+</dl>
+</section>
+</main>
+<script>
+const data=/*REPORT_DATA*/null;
+const el=id=>document.getElementById(id), fmt=n=>n.toFixed(5);
+for(const name of ["ten","default"]){
+  const a=data[name];el(name==="ten"?"ten":"original").textContent=fmt(a.mean)+" ± "+fmt(a.sem);
+}
+el("repo").href="https://github.com/crisbodnar/ndp/tree/"+data.commit;
+el("image").textContent=data.image;
+el("conclusion").textContent="固定 10 点时，五组末轮平均误差比论文参考值"+(data.ten.relative>=0?"高":"低")+(Math.abs(data.ten.relative)*100).toFixed(2)+"%。两种取点规则下的均值相差 "+fmt(Math.abs(data.ten.mean-data.default.mean))+"。";
+const mean=key=>Array.from({length:data.epochs},(_,i)=>data.records.reduce((a,r)=>a+r[i][key],0)/data.seeds.length);
+const curves={ten:mean("ten"),default:mean("default")};
+for(const [i,seed] of data.seeds.entries()){
+ el("seed").add(new Option("种子 "+seed,i));
+ const row=data.records[i].at(-1),tr=el("rows").insertRow();
+ for(const v of [seed,fmt(row.ten),fmt(row.default),row.default_indices.length,data.seconds[i].toFixed(1)])tr.insertCell().textContent=v;
+}
+for(const [key,label] of [["mean","均值"],["sem","标准误"]]){
+ const tr=el("stats").insertRow();
+ for(const v of [label,fmt(data.ten[key]),fmt(data.default[key]),"",""])tr.insertCell().textContent=v;
+}
+const canvas=el("chart"),ctx=canvas.getContext("2d");
+function render(){
+ const seed=Number(el("seed").value),idx=Number(el("epoch").value)-1;
+ const seq=k=>seed<0?curves[k]:data.records[seed].map(r=>r[k]);
+ const a=seq("ten"),b=seq("default"),values=[0.0209,...a,...b];
+ const floor=Math.max(1e-10,Math.min(...values)*.75),max=Math.max(...values)*1.25;
+ const w=canvas.clientWidth,h=canvas.clientHeight,ratio=window.devicePixelRatio||1;
+ canvas.width=w*ratio;canvas.height=h*ratio;ctx.scale(ratio,ratio);
+ const x=i=>52+i*(w-73)/29,y=v=>15+(h-50)*Math.log(max/Math.max(floor,v))/Math.log(max/floor);
+ const line=(x1,y1,x2,y2,color)=>{ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke()};
+ ctx.fillStyle="#536560";ctx.font="12px Segoe UI, sans-serif";ctx.textAlign="right";
+ for(let power=Math.floor(Math.log10(floor));power<=Math.ceil(Math.log10(max));power++){
+  for(const tick of [1,2,5]){const v=tick*10**power;if(v<floor||v>max)continue;
+    line(x(0),y(v),x(29),y(v),"#dae4e0");ctx.fillText(String(+v.toPrecision(2)),43,y(v)+4);
+  }
+ }
+ ctx.textAlign="center";
+ for(const i of [1,5,10,15,20,25,30])ctx.fillText(i,x(i-1),h-11);
+ ctx.setLineDash([5,4]);line(x(0),y(.0209),x(29),y(.0209),"#415277");ctx.setLineDash([]);
+ line(x(idx),10,x(idx),h-29,"#939f9c");
+ for(const [series,color] of [[b,"#b84b20"],[a,"#027055"]]){
+  ctx.strokeStyle=color;ctx.lineWidth=2.2;ctx.beginPath();series.forEach((v,i)=>ctx.lineTo(x(i),y(v)));ctx.stroke();
+  ctx.beginPath();ctx.fillStyle=color;ctx.arc(x(idx),y(series[idx]),4,0,2*Math.PI);ctx.fill();
+ }
+ el("position").textContent="第 "+(idx+1)+" 轮";
+ el("tenValue").textContent="固定 10 点 "+fmt(a[idx]); el("defaultValue").textContent="仓库默认 "+fmt(b[idx]);
+ Array.from(el("rows").rows).forEach((r,i)=>r.classList.toggle("selected",i===seed));
+}
+canvas.addEventListener("pointermove",e=>{el("epoch").value=1+Math.round((e.offsetX-52)*29/(canvas.clientWidth-73));render()});
+el("seed").onchange=render;el("epoch").oninput=render;window.addEventListener("resize",render);render();
+</script>
+</body>
+</html>

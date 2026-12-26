@@ -204,9 +204,9 @@ document.addEventListener("click", (e) => {
       modal.close();
       await route(true);
     });
-  if (action === "resume")
+  if (action === "resume" || action === "trial")
     return perform(async () => {
-      await api("jobs/" + job.id + "/resume", { version: job.version });
+      await api("jobs/" + job.id + "/resume", { version: job.version, trial: action==="trial" });
       await route();
     });
   if (action === "package") {
