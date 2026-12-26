@@ -12,7 +12,6 @@ import pytest
 
 from app.studio import sources
 from app.studio.evaluation.cases import CASES
-from app.studio.provision.model_support import runtime
 
 CASE = CASES[0]
 
@@ -23,7 +22,6 @@ def isolated(monkeypatch):
     for module, name in (
         (httpx, "get"),
         (httpx, "stream"),
-        (runtime.subprocess, "run"),
     ):
         monkeypatch.setattr(module, name, Mock(side_effect=AssertionError(name)))
 
@@ -158,108 +156,3 @@ def test_offline_cache_is_scoped_to_repository_and_preserves_pin(tmp_path, monke
         sources.archive_source(tmp_path, CASE.repo_url, progress=log)
     assert (first / "README.md").is_file()
     assert stream.call_count == 4
-
-
-@pytest.fixture
-def installation(tmp_path, monkeypatch):
-    installer = tmp_path / "system" / "powershell" / "v1.0" / "powershell.exe"
-    installer.parent.mkdir(parents=True)
-    installer.touch()
-    root = tmp_path / "model"
-    root.mkdir()
-    (root / "runtime.txt").write_text("runtime-000000000000", encoding="ascii")
-    monkeypatch.setattr(runtime, "architecture", lambda: "x64")
-    monkeypatch.setattr(runtime, "powershell", lambda: installer)
-    monkeypatch.setattr(runtime, "available", lambda _: runtime.MIN_FREE)
-    monkeypatch.setattr(runtime, "os", SimpleNamespace(name="nt", pathsep=";"))
-    monkeypatch.setattr(
-        runtime, "versions", lambda _: (runtime.NODE_VERSION, runtime.DSH_VERSION)
-    )
-    monkeypatch.setattr(runtime, "verify_sdk", Mock(return_value=True))
-    data = archive(f"node-v{runtime.NODE_VERSION}-win-x64/node.exe")
-    monkeypatch.setitem(runtime.NODE_SHA256, "x64", hashlib.sha256(data).hexdigest())
-    stream = Mock(return_value=nullcontext(response(content=data)))
-    monkeypatch.setattr(httpx, "stream", stream)
-    return root
-
-
-@pytest.mark.parametrize(
-    "error,compatibility",
-    [(b"ERR_PNPM_PEER_DEP_ISSUES", True), (b"ECONNRESET", False)],
-)
-def test_clean_retry_after_known_failure(
-    installation, monkeypatch, error, compatibility
-):
-    log = Mock()
-    old = runtime.active(installation)
-    runner = Mock(
-        side_effect=[
-            SimpleNamespace(returncode=1, stdout=b"private " + error),
-            SimpleNamespace(returncode=0, stdout=b""),
-        ]
-    )
-    monkeypatch.setattr(runtime.subprocess, "run", runner)
-    runtime.install(installation, log)
-    first, second = runner.call_args_list
-    assert first.kwargs["cwd"] != second.kwargs["cwd"]
-    assert "PNPM_CONFIG_NODE_LINKER" not in first.kwargs["env"]
-    assert second.kwargs["env"].get("PNPM_CONFIG_NODE_LINKER") == (
-        "hoisted" if compatibility else None
-    )
-    assert runtime.DSH_VERSION in second.args[0]
-    assert not any("private" in c.args[0] for c in log.call_args_list)
-    assert any("重试一次" in c.args[0] for c in log.call_args_list)
-    httpx.stream.assert_called_once()
-    assert not httpx.stream.call_args.kwargs["trust_env"]
-    assert not httpx.stream.call_args.kwargs["follow_redirects"]
-    assert runtime.active(installation) != old
-    runtime.verify_sdk.assert_called_once()
-
-
-@pytest.mark.parametrize("error,attempts", [(b"ERESOLVE", 2), (b"ENOSPC", 1)])
-def test_failed_repair_keeps_previous_runtime_and_verified_zip(
-    installation, monkeypatch, error, attempts
-):
-    old = runtime.active(installation)
-    runner = Mock(
-        return_value=SimpleNamespace(returncode=1, stdout=error + b" private")
-    )
-    monkeypatch.setattr(runtime.subprocess, "run", runner)
-    with pytest.raises(runtime.SetupError, match="重试|重新准备") as failure:
-        runtime.install(installation, Mock())
-    assert "private" not in str(failure.value)
-    assert runner.call_count == attempts and runtime.active(installation) == old
-    assert not list(installation.glob("runtime-*"))
-    runtime.verify_sdk.assert_not_called()
-    httpx.stream.assert_called_once()
-    runner.return_value.returncode = 0
-    httpx.stream.side_effect = AssertionError("cached Node should be reused")
-    runtime.install(installation, Mock())
-    assert runtime.active(installation) != old
-
-
-def test_bad_node_cache_and_network_do_not_run_any_installer(installation, monkeypatch):
-    path = installation / f"node-v{runtime.NODE_VERSION}-win-x64.zip"
-    path.write_bytes(b"broken")
-    stream = Mock(side_effect=httpx.ConnectError("private"))
-    monkeypatch.setattr(httpx, "stream", stream)
-    with pytest.raises(runtime.SetupError, match="nodejs.org") as error:
-        runtime.install(installation, Mock())
-    assert stream.call_count == 3 and "private" not in str(error.value)
-    runtime.subprocess.run.assert_not_called()
-    assert path.read_bytes() == b"broken"
-    assert runtime.active(installation) == runtime.Runtime.under(
-        installation / "runtime-000000000000"
-    )
-
-
-def test_mismatched_versions_block_publication_after_retry(installation, monkeypatch):
-    old = runtime.active(installation)
-    runner = Mock(return_value=SimpleNamespace(returncode=0))
-    monkeypatch.setattr(runtime.subprocess, "run", runner)
-    monkeypatch.setattr(runtime, "versions", lambda _: ("v24.9", "0.1.0"))
-    with pytest.raises(runtime.SetupError, match="版本检查"):
-        runtime.install(installation, Mock())
-    assert runner.call_count == 2 and runtime.active(installation) == old
-    assert runner.call_args.kwargs["env"]["PNPM_CONFIG_NODE_LINKER"] == "hoisted"
-    runtime.verify_sdk.assert_not_called()

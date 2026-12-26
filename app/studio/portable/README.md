@@ -18,7 +18,7 @@
 
 构建器从 [Python 官方发布页](https://www.python.org/downloads/release/python-31210/) 对应的 x64 嵌入包获取解释器。第一次构建需要网络或预先准备同名原始 ZIP。优先读取 artifacts/portable/python-3.12.10-embed-amd64.zip，缺少时使用指定输出目录的缓存。每次解压前比对 [官方 Sigstore 数据](https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.sigstore) 所列 SHA-256，值为 4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3。这里核对的是发布校验值，未做独立的 Sigstore 信任链验证。
 
-只按白名单收集在用的代码、界面资源、提示词及已安装 wheel 的运行文件。后者逐项核对 RECORD 中的 SHA-256。components.json 记录解释器来源、核心版本和依赖版本。app 直接指定外部 DSH 程序，故包中仅包含 SDK 所需的 Python 文件。PDF 使用文字提取和渲染接口，未携带布局模型。包内不含 .venv、安装器、个人配置、论文、评测快照、测试记录或旧任务。保留空的 artifacts/evaluation 供用户下载后复用。可选模型配置所需的 setup_dsh.ps1、configure.ps1 和 store.ps1 随包提供，构建和启动时均不执行。
+只按白名单收集在用的代码、界面资源、提示词及已安装 wheel 的运行文件。后者逐项核对 RECORD 中的 SHA-256。components.json 记录解释器来源、核心版本和依赖版本。共享分析器使用 SDK 的 Python 接口。模型请求由工作台内置模块发送。PDF 使用文字提取和渲染接口，未携带布局模型。包内不含 .venv、安装器、个人配置、论文、评测快照、测试记录或旧任务。保留空的 artifacts/evaluation 供用户下载后复用。模型接入不需要另装命令行工具。
 
 ## 验证记录
 

@@ -7,11 +7,14 @@ import os
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
 from app.config import ARTIFACTS_DIR
 
+from .provision import model
+from .provision.model_support import compat, service
 from .quartet import plan_for
 from .server import Studio
 
@@ -150,6 +153,84 @@ def replay_series(page, server, directory, source):
     page.screenshot(path=directory / "replay-offline.png", full_page=True)
 
 
+def model_form_check(page, shot, click):
+    """Only run inside the temporary app profile created in main()."""
+    expect(page.get_by_text("尚未设置", exact=True)).to_be_visible()
+    expect(page.locator(".service-pick input:checked")).to_have_count(0)
+    expect(page.locator(".legacy-model")).to_have_count(0)
+    address = page.get_by_role("textbox", name="API 地址")
+    expect(address).to_be_visible()
+    page.get_by_text("DeepSeek 官方", exact=True).click()
+    expect(address).to_have_value("https://api.deepseek.com")
+    page.get_by_text("OpenAI 官方", exact=True).click()
+    expect(page.get_by_role("link", name="获取官方密钥")).to_be_visible()
+    expect(address).to_have_value("https://api.openai.com/v1")
+    secret = page.locator("#service-secret")
+    secret.fill("test-only-value")
+    address.fill("https://example.invalid/api/v1/chat/completions")
+    expect(secret).to_have_value("")
+    expect(page.get_by_role("radio", name="自定义地址")).to_be_checked()
+    expect(page.locator("#destination strong")).to_have_text(
+        "https://example.invalid/api/v1/chat/completions"
+    )
+    protocol = page.get_by_role("combobox", name="接口类型")
+    expect(protocol).to_have_value("chat")
+    address.fill("https://example.invalid/api/v1/responses")
+    expect(protocol).to_have_value("responses")
+    secret.fill("isolated-test-credential")
+    expect(page.get_by_role("textbox", name="模型名称")).to_have_value("")
+    with patch.object(
+        compat, "list_models", return_value=["demo-chat", "demo-small", "other-chat"]
+    ) as listing:
+        click("获取可用模型")
+        expect(page.locator("#catalog-options button")).to_have_count(3)
+        listing.assert_called_once()
+        assert service.current() is None
+        expect(page.get_by_role("textbox", name="模型名称")).to_have_value("")
+        box = page.get_by_role("searchbox", name="筛选模型")
+        box.fill("demo")
+        expect(page.locator("#catalog-options button")).to_have_count(2)
+        shot("custom-api", True)
+        box.fill("SMALL")
+        box.press("Enter")
+        expect(page.get_by_role("textbox", name="模型名称")).to_have_value("demo-small")
+        click("重新选择")
+        expect(page.locator("#catalog-options button")).to_have_count(3)
+        click("demo-chat")
+        expect(page.get_by_role("textbox", name="模型名称")).to_have_value("demo-chat")
+        listing.assert_called_once()
+    with patch.object(
+        compat, "list_models", side_effect=compat.ModelError("服务不提供列表")
+    ):
+        click("获取可用模型")
+        expect(page.locator("#catalog-status")).to_contain_text("不提供列表")
+        expect(page.get_by_role("textbox", name="模型名称")).to_have_value("demo-chat")
+    with patch.object(
+        compat, "request", side_effect=compat.ModelError(compat._status(408))
+    ) as request:
+        click("保存设置")
+        expect(page.get_by_text("已保存 · 未测试", exact=True)).to_be_visible()
+        request.assert_not_called()
+        click("测试连接")
+        expect(page.locator("#service-result")).to_contain_text("超时")
+        request.assert_called_once()
+        shot("api-timeout", True)
+    page.reload()
+    expect(address).to_have_value("https://example.invalid/api/v1")
+    expect(secret).to_have_value("")
+    expect(page.locator("#destination strong")).to_have_text(
+        "https://example.invalid/api/v1/responses"
+    )
+    address.fill("https://other.invalid/v1")
+    expect(page.get_by_role("button", name="测试连接")).to_be_hidden()
+    expect(secret).to_have_attribute("required", "")
+    click("取消修改")
+    click("移除设置")
+    click("确认移除")
+    expect(page.get_by_text("尚未设置", exact=True)).to_be_visible()
+    assert service.current() is None
+
+
 def check(server, directory):
     root = f"http://127.0.0.1:{server.server_port}/"
     errors, checks = [], []
@@ -217,6 +298,10 @@ def check(server, directory):
         page.get_by_role("link", name="设置", exact=True).click()
         expect(page.locator(".cap").first).to_be_visible()
         shot("settings", True)
+        model_form_check(page, shot, click)
+        checks.append(
+            "模拟模型配置 · 3 个服务、协议切换、密钥留空、离线保存、超时和移除"
+        )
         if page.locator('[data-id="install_docker"]').count():
             page.locator('[data-id="install_docker"]').click()
             expect(page.locator("dialog")).to_contain_text("Docker")
@@ -345,7 +430,13 @@ def main():
     base.mkdir(exist_ok=True, parents=True)
     directory = Path(mkdtemp(dir=base, prefix="run-"))
     print(directory, flush=True)
-    with TemporaryDirectory() as tmp, Studio(0, root=Path(tmp)) as server:
+    with (
+        TemporaryDirectory() as tmp,
+        patch.object(model, "_root", return_value=Path(tmp) / "private"),
+        patch.object(service, "_session", None),
+        patch.object(service, "_verified", ""),
+        Studio(0, root=Path(tmp)) as server,
+    ):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

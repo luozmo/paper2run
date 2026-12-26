@@ -126,7 +126,7 @@ def install_runtime(folder: Path, cache: Path) -> dict:
 def core_file(name: str) -> bool:
     return bool(
         re.fullmatch(
-            r"scripts/(?:run_paper\.py|setup_dsh\.ps1)|app/prompts/(?:base_rules|extract_paper|plan_environment|"
+            r"scripts/run_paper\.py|app/prompts/(?:base_rules|extract_paper|plan_environment|"
             r"plan_reproduction|repair_runtime|reproduction_agent)\.md|"
             r"app/(?:__init__|approval|cache|config|dsh_agent|interfaces|models|pdf_loader|"
             r"progress|prompt_loader)\.py|"
@@ -142,7 +142,6 @@ def studio_file(name: str) -> bool:
             r"app/studio/(?:LUCIDE-LICENSE\.txt|"
             r"evaluation/ndp_report\.html|"
             r"web/[\w-]+\.(?:html|css|js|svg|png|woff2)|"
-            r"provision/model_support/(?:configure|store)\.ps1|"
             r"(?:evaluation/|provision/(?:(?:model_support|windows)/)?)?"
             r"(?!(?:browser_check|check_reference|quartet|test_\w+)\.py)\w+\.py)",
             name,

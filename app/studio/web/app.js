@@ -1,6 +1,7 @@
 import { $, esc, icon, api, active, popup, notify } from "./ui.js";
 import { home, historyPage, filtered } from "./home.js";
 import { settings, permission } from "./settings.js";
+import { bindModel } from "./models.js";
 import { jobPage, selected } from "./task.js";
 import { live, seriesPage, prepareSeries, plotSeries } from "./series.js";
 
@@ -76,6 +77,7 @@ async function route(refresh = false) {
         const info = await api("setup" + (refresh ? "" : "/check"));
         if (token !== epoch) return;
         page.innerHTML = settings(info, data.capacity, id);
+        bindModel({...info.model,busy:info.last.running},route,perform);
         if (info.last.running) timer = setTimeout(() => route(true), 1200);
       } else
         page.innerHTML = name === "history" ? historyPage(data) : home(data);

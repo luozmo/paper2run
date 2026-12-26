@@ -148,7 +148,7 @@ def test_existing_mismatch_never_executed(monkeypatch, tmp_path):
 
 def _mock_setup(tmp_path, monkeypatch):
     provider = Mock()
-    provider.probe.return_value = {"ready": False, "actions": ["install"]}
+    provider.probe.return_value = {"ready": True, "diagnosis_ready": True}
     monkeypatch.setattr(
         windows,
         "probe",
@@ -223,5 +223,6 @@ def test_signature_timeout_does_not_block_other_capabilities(tmp_path, monkeypat
     )
     state = m.view()
     assert "cache_issue" in state["system"]["storage"]
-    assert "install" in state["actions"]
+    assert state["model"]["ready"]
+    assert "install_wsl" in state["actions"]
     assert not state["last"]

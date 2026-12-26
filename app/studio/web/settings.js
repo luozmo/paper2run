@@ -1,4 +1,5 @@
 import { storage } from "./storage.js";
+import { modelSettings } from "./models.js";
 import { esc, icon, external, popup, api } from "./ui.js";
 export function settings(info, cap, id) {
   const { model, system, actions, last, advice } = info;
@@ -25,26 +26,7 @@ export function settings(info, cap, id) {
  ${last.message ? `<div role="status" class="note ${last.ok || last.running ? "" : "warn"}">${icon(last.running ? "loader-circle" : "info")}<span>${esc(last.message)}</span>${button("diagnose")}</div>` : ""}
  ${advice ? `<section class="advice"><h3>AI 诊断建议</h3><p>${esc(advice.cause)}</p><p>${esc(advice.why)}</p>${button(advice.next)}</section>` : ""}
  ${item("file-text", "论文与代码分析", "本地读取与分析已就绪。", `<a class="link" href="#/">上传论文 ${icon("arrow-right")}</a>`, "", true)}
- ${item(
-   "workflow",
-   "生成复现计划",
-   model.ready
-     ? "本地组件与凭据文件已找到。尚未验证账户和余额。"
-     : model.runtime_ready
-       ? "需要本机模型凭据。"
-       : model.install_blocked || !actions.install
-         ? model.summary
-         : "需要准备本地模型组件。" + (model.install_note || ""),
-   button("install", "primary") +
-     (model.credentials_ready && !model.runtime_ready
-       ? ""
-       : button(
-           "configure",
-           model.runtime_ready && !model.ready ? "primary" : "secondary",
-         )),
-   `<details><summary>模型与版本 ${icon("chevron-down")}</summary><p>${esc(cap.model)} · Node ${esc(model.node_version || "未配置")} · DSH ${esc(model.dsh_version || "未配置")}</p>${button("verify")}</details>`,
-   model.ready,
- )}
+ ${modelSettings(model)}
  ${item(
    "play",
    "运行论文实验",

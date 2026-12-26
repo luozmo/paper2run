@@ -10,7 +10,10 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from app.approval import HumanReviewCancelled
+from app.dsh_agent import DshAgentError
 
 ACTIVE = {"running", "waiting", "stopping"}
 JOB_ID = re.compile(r"[0-9a-f]{16}")
@@ -168,6 +171,18 @@ class Job:
             target(self)
         except HumanReviewCancelled:
             end = "stopped"
+        except (DshAgentError, ValidationError) as exc:
+            end = "error"
+            if self.state.get("checkpoint") in {"analysis", "environment", "review"}:
+                saved = (self.workspace / "reviewed.json").is_file()
+                progress = "论文信息已保存。" if saved else "已保留原来的任务。"
+                error = f"模型未返回符合要求的完整结果。{progress}请核对模型设置后再试，重新请求可能收费。"
+            else:
+                error = (
+                    public(exc)
+                    if not isinstance(exc, DshAgentError)
+                    else "模型没有返回完整的论文信息，请检查配置后再试。"
+                )
         except Exception as exc:  # noqa: BLE001 - worker boundary must always leave ACTIVE
             end, error = "error", public(exc) or type(exc).__name__
         with self.gate:

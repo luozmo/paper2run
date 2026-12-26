@@ -1,0 +1,307 @@
+.model-section.cap {
+  grid-template-columns: auto minmax(0, 1fr);
+  padding-block: 23px;
+}
+.model-main {
+  min-width: 0;
+  max-width: 840px;
+}
+.model-main .spread {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.model-state {
+  font-size: 13px;
+  color: var(--muted);
+}
+.model-state.ok {
+  color: var(--green);
+  font-weight: 600;
+}
+#model-settings [hidden] {
+  display: none !important;
+}
+#service-form {
+  display: block;
+  max-width: 720px;
+  margin: 16px 0 0;
+}
+.service-pick {
+  border: 0;
+  min-width: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  margin: 0 0 16px;
+  background: var(--soft);
+  border-radius: 7px;
+  padding: 4px;
+}
+.service-pick legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.service-pick label {
+  display: block;
+  position: relative;
+  margin: 0;
+  cursor: pointer;
+}
+.service-pick input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.service-pick span {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 38px;
+  line-height: 1.2;
+  font-size: 14px;
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 5px;
+  font-weight: 500;
+}
+.service-pick span:hover {
+  color: var(--ink);
+  background: #edf1ef;
+}
+.service-pick input:checked + span {
+  border-color: #c2d8d0;
+  color: var(--green);
+  font-weight: 650;
+  background: white;
+  box-shadow: 0 1px 2px #143d3012;
+}
+.service-pick input:focus-visible + span {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.api-fields label,
+.key-label {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+.api-fields input:not([type="checkbox"]),
+.api-fields select {
+  font-size: 15px;
+  padding: 9px 12px;
+  font-weight: 400;
+  margin: 6px 0 0;
+  min-width: 0;
+  width: 100%;
+  height: 43px;
+  max-width: none;
+  background: white;
+}
+.api-fields input::placeholder {
+  color: #667575;
+}
+.api-fields small {
+  display: block;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 5px;
+}
+.key-label span {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.key-label .link {
+  font-size: 13px;
+  font-weight: 500;
+}
+.key-label {
+  margin-top: 14px;
+}
+.catalog-command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin: 14px 0 8px;
+}
+.catalog-command small {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.model-main .catalog-note {
+  font-size: 13px;
+  margin: 10px 0;
+}
+#model-catalog {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  margin: 8px 0 12px;
+}
+.api-fields .catalog-filter {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  gap: 8px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+.api-fields .catalog-filter #catalog-filter {
+  border: 0;
+  margin: 0;
+  padding: 6px 0;
+  font-size: 14px;
+  height: 38px;
+}
+.catalog-filter:focus-within {
+  box-shadow: inset 0 -2px 0 var(--green);
+}
+#catalog-options {
+  max-height: 184px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px;
+}
+#catalog-options button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  text-align: left;
+  width: 100%;
+  background: white;
+  border: 0;
+  border-radius: 4px;
+  padding: 8px 11px;
+  font-weight: 400;
+  font-size: 14px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#catalog-options button:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  background: var(--sage);
+  color: var(--green);
+  outline-offset: -2px;
+}
+#catalog-options small {
+  margin: 10px;
+}
+.service-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 16px;
+  margin: 14px 0;
+}
+.service-options > label {
+  min-width: 0;
+}
+.api-fields .service-advanced {
+  margin: 10px 0;
+  padding: 0;
+}
+.api-fields .stream-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 12px;
+}
+.stream-check input {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+}
+.stream-check small {
+  margin: 0;
+}
+.model-submit {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.model-submit {
+  margin-top: 14px;
+}
+.model-submit small {
+  margin: 0;
+}
+.service-destination {
+  margin: 12px 0;
+  display: flex;
+  align-items: baseline;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.service-destination span {
+  color: var(--muted);
+}
+.service-destination strong {
+  color: var(--green);
+  font-weight: 600;
+  min-width: 0;
+}
+#key-link {
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--muted);
+}
+.model-main .model-feedback {
+  color: var(--green);
+  background: var(--sage);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-top: 12px;
+}
+.model-main .model-feedback.problem {
+  color: #873b22;
+  background: #fff4ed;
+}
+.model-main button[data-model="forget"] {
+  margin-left: auto;
+  color: var(--muted);
+}
+@media (max-width: 760px) {
+  .model-section.cap {
+    gap: 12px;
+  }
+  .service-options {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .service-pick span {
+    font-size: 13px;
+  }
+  .api-fields small,
+  .model-submit small {
+    font-size: 13px;
+  }
+}
+@media (max-width: 560px) {
+  .model-section.cap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .model-section .cap-icon {
+    display: none;
+  }
+  .model-submit small {
+    flex-basis: 100%;
+  }
+  .service-pick {
+    gap: 1px;
+  }
+  .service-pick span {
+    font-size: 12px;
+    text-align: center;
+  }
+}

@@ -388,6 +388,7 @@ def test_failed_smoke_never_runs_experiment(mock_team):
 def test_ui_http_plan_and_download(mock_team, monkeypatch, tmp_path):
     """Loopback requests with a real test PDF and no outbound calls or local processes."""
     from app.repo_discovery import GitHubRepoDiscovery
+    from app.studio.provision import model
     from app.studio.server import Studio
 
     data = mock_team
@@ -402,10 +403,7 @@ def test_ui_http_plan_and_download(mock_team, monkeypatch, tmp_path):
             return PaperReport(paper=PaperMetadata(title="Fixture")).model_dump_json()
         return data.fake_model(prompt, path, session)
 
-    cls = team.cli.PaperAnalysisAgent
-    monkeypatch.setattr(
-        team.cli, "PaperAnalysisAgent", lambda **kw: cls(runner=fake_extract, **kw)
-    )
+    monkeypatch.setattr(model, "agent_kwargs", lambda: {"runner": fake_extract})
     monkeypatch.setattr(
         GitHubRepoDiscovery, "acquire", lambda self, *, repo_url: data.repository
     )

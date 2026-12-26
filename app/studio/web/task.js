@@ -438,6 +438,7 @@ function nextStep(j, setup) {
  <div class="actions">
  ${j.sample==="ndp"&&j.reference&&key==="analysis"?`<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>`:""}
  ${required ? `<a class="secondary" href="#/settings/${j.id}">${icon("sliders-horizontal")}准备${!j.trial&&!setup.model.ready ? "模型服务" : "运行环境"}</a><span class="muted">${j.trial?"":label+" · "}${esc(required)}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
+ ${!required && !j.trial && j.status==="error" && ["analysis","review","environment"].includes(key)?`<a class="link" href="#/settings/${j.id}">${icon("sliders-horizontal")}修改模型设置</a>`:""}
  <a class="link" href="#/">稍后继续</a></div></section>`;
 }
 export function jobPage(j, setup) {

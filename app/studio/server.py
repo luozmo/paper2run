@@ -20,6 +20,7 @@ from . import papers, team
 from .evaluation.cases import CASES
 from .jobs import Conflict, Jobs, public
 from .provision.manager import Setup
+from .provision.model_support import compat, service
 from .series import Series, eligible
 
 WEB = Path(__file__).parent / "web"
@@ -360,6 +361,53 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         jobs = self.server.jobs
+        if path in {
+            "/api/setup/model/list",
+            "/api/setup/model/save",
+            "/api/setup/model/test",
+            "/api/setup/model/forget",
+        }:
+            data = json.loads(self.body(12288))
+            if not isinstance(data, dict):
+                raise ValueError("模型设置无效。")
+            setup = self.server.setup
+            with setup.lock:
+                if setup.last.get("running"):
+                    raise Conflict("请在当前设置操作结束后再试。")
+                if path.endswith("/list"):
+                    if data.get("confirm") is not True:
+                        raise Conflict("请先确认要向该地址获取模型列表。")
+                    item = service.for_listing(data)
+                elif path.endswith("/test"):
+                    if data.get("confirm") is not True:
+                        raise Conflict("请先确认联网测试可能产生费用。")
+                    item = service.checked(data.get("revision"))
+                else:
+                    setup.ticket = None
+                    if path.endswith("/save"):
+                        service.save(data)
+                    else:
+                        service.forget(data.get("revision"))
+                    setup.current = {}
+                    return self.respond({"ok": True})
+            if path.endswith("/list"):
+                try:
+                    return self.respond(
+                        {"ok": True, "models": compat.list_models(item)}
+                    )
+                except compat.ModelError as exc:
+                    return self.respond({"ok": False, "message": str(exc)})
+            try:
+                compat.request(item, compat.TEST_PROMPT, testing=True)
+            except compat.ModelError as exc:
+                with setup.lock:
+                    service.invalidate(item)
+                    setup.current = {}
+                return self.respond({"ok": False, "message": str(exc)})
+            with setup.lock:
+                service.checked(item.revision)
+                setup.current = {}
+            return self.respond({"ok": True})
         batch = re.fullmatch(
             r"/api/jobs/([0-9a-f]{16})/series/(prepare|start|pause)", path
         )
@@ -407,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path in {"/api/jobs/pdf", "/api/jobs/dsh"}:
             dsh = path.endswith("dsh")
             if dsh and not team.capacity()["dsh"]:
-                raise ValueError("当前未找到 DSH，请先检查运行配置。")
+                raise ValueError("请先在设置中连接模型服务。")
             body = self.body(MAX_PDF)
             if b"%PDF-" not in body[:1024]:
                 raise ValueError("文件不是有效的 PDF。")

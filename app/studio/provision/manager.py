@@ -13,17 +13,6 @@ from ..jobs import Conflict, now, public, save_json
 from . import model, windows
 from .windows import storage
 
-MODEL_ACTIONS = {
-    "install": (
-        "准备模型组件",
-        "下载并检查应用专用的运行组件。只写入本地应用目录和临时目录，不会调用模型。",
-    ),
-    "configure": (
-        "配置模型凭据",
-        "在独立本机窗口填写密钥。按模型服务原生格式以明文存入仅当前 Windows 账户可访问的目录，同账户进程仍可读取。浏览器不接收密钥。",
-    ),
-    "verify": ("验证模型组件", "检查本地运行组件及凭据文件状态，不向模型发送内容。"),
-}
 SYSTEM = {"install_wsl", "update_wsl", "install_docker", "start_docker", "check_docker"}
 DIAGNOSIS = "diagnose"
 ISSUES = {
@@ -154,9 +143,6 @@ class Setup:
                         )
                     system["storage"] = layout
         actions = {}
-        for item in model_info["actions"]:
-            if item in MODEL_ACTIONS:
-                actions[item] = MODEL_ACTIONS[item]
         if system.get("action") in SYSTEM:
             detail = system["detail"]
             if self.layout and system["action"] in {
@@ -168,16 +154,17 @@ class Setup:
                 detail += f" 本次临时工作区 {paths['scratch']}。"
                 if system["action"] == "install_docker":
                     if self.layout.get("package_ready"):
-                        detail = detail.replace("将从 Docker 官网下载安装包并核对数字签名", "将复用本机已验证的官方安装包，并在启动前复核签名")
+                        detail = detail.replace(
+                            "将从 Docker 官网下载安装包并核对数字签名",
+                            "将复用本机已验证的官方安装包，并在启动前复核签名",
+                        )
                     detail += f" 程序 {paths['program']}。镜像与容器 {paths['disk']}。"
             actions[system["action"]] = (system["label"], detail)
-        if "install" in actions and model_info.get("install_note"):
-            label, description = actions["install"]
-            actions["install"] = (label, description + " " + model_info["install_note"])
         if model_info.get("diagnosis_ready") and not self.last.get("ok", True):
+            target = model_info.get("connection", {}).get("label", "当前模型服务")
             actions[DIAGNOSIS] = (
                 "请求 AI 诊断",
-                "将发送组件就绪状态、失败类别和可选动作给 DeepSeek，可能产生费用。不会发送论文、日志、文件路径或执行修复。",
+                f"将发送组件就绪状态、失败类别和可选动作给 {target}，可能产生费用。不会发送论文、日志、文件路径或执行修复。",
             )
         self.facts = {
             "model_ready": bool(model_info["ready"]),
@@ -188,7 +175,7 @@ class Setup:
             ),
             "issue": classify(self.last.get("message", "")),
             "last_action": self.last.get("action")
-            if self.last.get("action") in SYSTEM | set(MODEL_ACTIONS)
+            if self.last.get("action") in SYSTEM
             else "none",
             "available_actions": [a for a in actions if a != DIAGNOSIS],
         }
@@ -307,7 +294,7 @@ class Setup:
                 ticket,
                 dict(self.facts),
                 time.monotonic(),
-                info["model"].get("install_location"),
+                info["model"].get("connection", {}).get("revision"),
                 self._binding(),
             )
             return {"ticket": ticket, "action": action, **info["actions"][action]}
@@ -316,19 +303,25 @@ class Setup:
         with self.lock:
             if not self.ticket or (action, ticket) != self.ticket[:2]:
                 raise Conflict("授权已失效，请重新核对操作。")
-            previous, issued, location, binding = self.ticket[2:]
+            previous, issued, revision, binding = self.ticket[2:]
             self.ticket = None
             if time.monotonic() - issued > 120:
                 raise Conflict("本次确认已超过 2 分钟，未执行操作。请重新核对后确认。")
             self.view(refresh=True)
             if action in SYSTEM and self.current["system"].get("space_warning"):
-                raise Conflict(self.current["system"]["space_warning"]+"。未执行操作。")
+                raise Conflict(
+                    self.current["system"]["space_warning"] + "。未执行操作。"
+                )
             if (
                 self.last.get("running")
                 or action not in self.current["actions"]
                 or self.facts != previous
                 or binding != self._binding()
-                or (action == "install" and location != self.current["model"].get("install_location"))
+                or (
+                    action == DIAGNOSIS
+                    and revision
+                    != self.current["model"].get("connection", {}).get("revision")
+                )
             ):
                 raise Conflict("本机状态已变化，请重新检查。")
             if (
@@ -364,7 +357,7 @@ class Setup:
                 )
                 result = {"ok": True, "message": "已生成建议，尚未执行任何修改。"}
             else:
-                handler = self.engine if action in SYSTEM else self.provider
+                handler = self.engine
                 if handler is windows and action in {
                     "install_docker",
                     "install_wsl",

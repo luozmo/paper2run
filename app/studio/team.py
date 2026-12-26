@@ -27,15 +27,12 @@ from .jobs import Job, public, save_json
 def capacity():
     from .provision import model, windows
 
-    try:
-        model_path = model.agent_kwargs()["dsh_bin"]
-    except (model.SetupError, OSError):
-        model_path = config.DSH_BIN
+    selected = model.probe()
     return {
-        "dsh": model_path.is_file(),
+        "dsh": selected["ready"],
         "docker": bool(shutil.which(config.DOCKER_BIN) or windows.docker_bin()),
         "git": bool(shutil.which(config.GIT_BIN)),
-        "model": config.DSH_MODEL,
+        "model": selected.get("connection", {}).get("model", ""),
         "runner": "workspace"
         in inspect.signature(cli._build_reproduction_modules).parameters,
         "metrics": all(

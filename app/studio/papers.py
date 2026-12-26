@@ -188,7 +188,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     if dsh and not restore:
         job.ask(
             "论文",
-            "将论文内容发送给已配置的 DSH 模型，可能产生费用。是否继续？",
+            "将论文内容发送给已配置的模型服务，可能产生费用。是否继续？",
             ["send"],
         )
         from .provision import model
@@ -196,7 +196,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         agent = run_paper.PaperAnalysisAgent(
             job_root=job.directory.parent, **model.agent_kwargs()
         )
-        job.log("论文", "正在通过 DSH 提取论文信息")
+        job.log("论文", "正在通过模型服务提取论文信息")
         analyzed = agent.analyze_pdf_with_context(path, job_id=job.directory.name)
         report = analyzed.report.model_copy(update={"selected_repo_url": None})
         paper = report.paper
@@ -422,11 +422,19 @@ def resume(job, root, setup):
     )
     file = job.workspace / "reviewed.json"
     if phase == "analysis":
+        connection = settings["model"].get("connection")
         label = (
-            "复用已提取的论文信息，调用模型生成复现计划，可能产生费用。"
-            if file.is_file()
-            else "将论文内容和仓库信息交给已配置的模型生成复现计划，可能产生费用。"
+            "将论文正文和仓库分析发送给"
+            + (connection["label"] if connection else "已配置的模型服务")
+            + "。"
         )
+        if file.is_file():
+            label += "复用已提取的信息，" + (
+                "发送 1 次请求生成计划。" if connection else "调用模型生成计划。"
+            )
+        elif connection:
+            label += "发送 2 次请求，先提取实验信息，再生成计划。"
+        label += "模型服务可能收费。"
         choice = job.ask("复现计划", label, ["plan", "finish"])
         if choice["action"] == "finish":
             return
