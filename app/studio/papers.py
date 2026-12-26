@@ -27,9 +27,9 @@ from app.repo_discovery import (
     RepositoryDiscoveryError,
 )
 from app.repo_inspection import RepositoryInspector
-from app.reporting import PaperReportRenderer
 from scripts import run_paper
 
+from . import experiments, reading
 from .evaluation.cases import CASES, ROOT
 from .evaluation.materials import sha256
 from .jobs import Job, save_json
@@ -44,6 +44,19 @@ class PaperLinks:
 
     def search_repositories(self, query, *, limit):
         return []
+
+
+def _join_title(lines, body):
+    """Join only line-end word breaks, preserving genuine hyphens."""
+    words = {x.casefold() for x in re.findall(r"[a-zA-Z]{4,}", body)}
+
+    def join(match):
+        whole = match[1] + match[2]
+        return whole if whole.casefold() in words else match[1] + "-" + match[2]
+
+    return re.sub(r"([a-zA-Z]+)-\n([a-zA-Z]+)", join, "\n".join(lines)).replace(
+        "\n", " "
+    )
 
 
 def printed_title(page):
@@ -62,8 +75,9 @@ def printed_title(page):
         return ""
     size, top, _ = max(lines, key=lambda item: item[0])
     return (
-        " ".join(
-            s for fs, y, s in lines if fs >= size * 0.93 and abs(top - y) < size * 4
+        _join_title(
+            [s for fs, y, s in lines if fs >= size * 0.93 and abs(top - y) < size * 4],
+            page.get_text("text"),
         )
         if size >= 12
         else ""
@@ -84,7 +98,7 @@ def read_paper(path: Path):
         )
         # Hidden hyperlink targets are common in papers with "Code" links.
         links = [
-            entry.get("uri", "")
+            (p.number + 1, entry.get("uri", ""))
             for p in pdf
             for entry in p.get_links()
             if "github.com/" in entry.get("uri", "").lower()
@@ -109,7 +123,12 @@ def read_paper(path: Path):
         raise ValueError(
             "没有可提取的文字，可能是扫描件。请先做 OCR 或选择有文字层的版本。"
         )
-    return paper, text + "\n" + "\n".join(dict.fromkeys(links)), doc
+    return (
+        paper,
+        text + "\n" + "\n".join(dict.fromkeys(link for _, link in links)),
+        doc,
+        reading.link_index(doc, links),
+    )
 
 
 def offline_candidates(paper, text):
@@ -121,7 +140,9 @@ def offline_candidates(paper, text):
 def render(job, report):
     out = job.workspace / "report"
     out.mkdir(exist_ok=True)
-    PaperReportRenderer().render(report=report, output_dir=out)
+    reading.WorkbenchRenderer(job.state.get("source") == "pdf").render(
+        report=report, output_dir=out
+    )
     save_json(job.workspace / "result.json", report.model_dump(mode="json"))
 
 
@@ -169,7 +190,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     path.write_bytes(content)
     job.log("论文", "正在本地读取 PDF")
     try:
-        paper, text, doc = read_paper(path)
+        paper, text, doc, links = read_paper(path)
     except (pymupdf.FileDataError, RuntimeError) as exc:
         raise ValueError("无法打开 PDF，请检查文件是否完整。") from exc
     save_json(job.workspace / "paper_text.json", doc.model_dump(mode="json"))
@@ -246,6 +267,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
             + (["choose"] if options else [])
             + ([] if search_done else ["search"])
         )
+        presented = reading.present(options, links)
         response = job.ask(
             "仓库选择",
             "核对论文与代码仓库",
@@ -259,6 +281,8 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
                 and pinned[o.url.lower()].archive(evaluation).is_file()
             },
             candidates=[o.model_dump(mode="json") for o in options],
+            candidate_links={o["url"]: o["link"] for o in presented},
+            display_order=[o["url"] for o in presented],
         )
         action = response["action"]
         if action == "rename" and response["value"]:
@@ -299,7 +323,9 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
             job.update(repo_warning="")
             continue
         if action == "finish":
-            report = report.model_copy(update={"repo_candidates": automatic})
+            report = report.model_copy(
+                update={"repo_candidates": reading.with_evidence(automatic, links)}
+            )
             render(job, report)
             job.log("分析报告", "已生成论文分析报告，未下载仓库", analysis=True)
             return
@@ -308,6 +334,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     job.log("仓库获取", f"已确认 {selected}", repository=selected)
     # The approved URL and the untouched discovery ranking serve different purposes.
     report = report.model_copy(update={"selected_repo_url": selected})
+    automatic = reading.with_evidence(automatic, links)
     service = ReviewedDiscovery(discovery, automatic, job)
     from .evaluation.benchmark import PinnedSource
 
@@ -331,14 +358,19 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         service = PinnedSource(automatic, selected, folder)
     pipeline = Paper2RunPipeline(
         discovery=service,
-        inspector=RepositoryInspector(),
-        renderer=PaperReportRenderer(),
+        inspector=reading.StudyInspector(),
+        renderer=reading.WorkbenchRenderer(not dsh),
         progress=job.log,
     )
     context = pipeline.run_with_context(
         paper=report, paper_text=text, output_dir=job.workspace / "report"
     )
     report = context.report
+    from . import repository
+
+    _, checkout = repository.verify(
+        job, selected=selected, expected=context.repository_path
+    )
     save_json(job.workspace / "result.json", report.model_dump(mode="json"))
     info = report.repo_inspection
     job.log(
@@ -347,6 +379,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         analysis=True,
         checkpoint="analysis",
         folder=context.repository_path.name,
+        checkout=checkout,
         reference=next(
             (
                 {
@@ -364,6 +397,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         ),
         inspection={
             "dependencies": len(info.dependencies),
+            "manifests": len(info.manifests),
             "entries": [e.path for e in info.entry_points][:20],
             "commands": info.run_commands[:20],
             "warnings": info.warnings[:10],
@@ -401,21 +435,26 @@ def resume(job, root, setup):
         "execution",
     } or state["source"] not in {"pdf", "dsh"}:
         raise ValueError("无法继续这份记录。")
-    repo = job.directory / "repositories" / state["folder"]
-    if (
-        not repo.is_dir()
-        or repo.resolve().parent != (job.directory / "repositories").resolve()
-    ):
-        raise ValueError("之前的仓库已不在任务目录，请重新获取。")
+    from . import recovery, repository
+
+    try:
+        repo, checkout = repository.verify(job)
+    except repository.RepositoryProblem:
+        job.update(blocker="repository")
+        raise
+    job.update(checkout=checkout, folder=repo.name, blocker=None)
     settings = setup.view(refresh=True)
-    if not settings["model"]["ready"]:
+    if not settings["model"]["ready"] and phase not in {"build", "execution"}:
         job.log("等待准备", "生成计划需要模型服务，已保存当前步骤。")
         return
-    if phase in {"build", "execution"} and not settings["system"]["ready"]:
-        job.log("等待准备", "实验运行条件尚未就绪，已保存环境方案。")
+    if phase == "execution" and not recovery.local_ready(job, setup):
         return
-    agent = run_paper.PaperAnalysisAgent(
-        job_root=job.directory.parent, **model.agent_kwargs()
+    agent = (
+        run_paper.PaperAnalysisAgent(
+            job_root=job.directory.parent, **model.agent_kwargs()
+        )
+        if settings["model"]["ready"]
+        else None
     )
     local = PaperReport.model_validate_json(
         (job.workspace / "result.json").read_bytes()
@@ -460,7 +499,11 @@ def resume(job, root, setup):
         PaperReport.model_validate_json(file.read_bytes()) if file.is_file() else local
     )
     context = SimpleNamespace(report=report, repository_path=repo)
-    text = "\n\n".join(page.text for page in load_pdf(pdf).pages)
+    text = (
+        "\n\n".join(page.text for page in load_pdf(pdf).pages)
+        if phase in {"analysis", "review"}
+        else ""
+    )
     team.plan_and_run(job, agent, context, text, resuming=phase, setup=setup)
 
 
@@ -524,6 +567,7 @@ def review_file(job: Job, data: bytes):
             ["approve"],
             options=[c.candidate_id for c in plan.experiment_candidates] or ["default"],
             plan=plan.model_dump(mode="json"),
+            experiment_notes=experiments.overview(plan),
             title=plan.paper_title,
         )
         if plan.experiment_candidates:

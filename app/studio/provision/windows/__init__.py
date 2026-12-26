@@ -210,13 +210,17 @@ def probe() -> dict:
 
 def check_local(progress: actions.Progress) -> bool:
     """A user-confirmed experiment can check the existing local engine in place."""
+    global _last
     if not _LOCK.acquire(blocking=False):
         return False
     try:
         item = inventory()
-        if _plan(item)["action"] != "check_docker" or not actions.local_endpoint(item):
+        if not actions.local_endpoint(item):
             return False
-        return _perform(item, "check_docker", progress)["ready"]
+        # A previously stopped service may have been started outside Studio.
+        status = actions.check(item, progress)
+        _last = (item.context, time.monotonic() + 120, status)
+        return status == "ready"
     except (actions.StepError, OSError, ValueError, subprocess.SubprocessError):
         return False
     finally:

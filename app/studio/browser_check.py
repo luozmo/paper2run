@@ -13,7 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from app.config import ARTIFACTS_DIR
 
-from .provision import model
+from .provision import model, windows
 from .provision.model_support import compat, service
 from .quartet import plan_for
 from .server import Studio
@@ -312,8 +312,16 @@ def check(server, directory):
         plan = plan_for().model_dump(mode="json")
         plan["selected_experiment_id"] = "C"
         record(plan)
-        expect(page.locator("input[value=C]")).to_be_checked()
-        page.locator("input[value=B]").check()
+        expect(page.locator("input[name=candidate][value=C]")).to_be_checked()
+        page.locator("input[name=compare][value=A]").check()
+        page.locator("input[name=compare][value=B]").check()
+        expect(page.locator("input[name=candidate][value=C]")).to_be_checked()
+        click("并排对比")
+        expect(page.locator(".experiment-matrix")).to_be_visible()
+        shot("compare", True)
+        click("选择第 2 项")
+        expect(page.locator("input[name=candidate][value=B]")).to_be_checked()
+        shot("selection", True)
         expect(page.locator('[data-action="approve"]')).to_be_visible()
         submit()
         expect(page.locator(".work")).to_contain_text("曲线分布")
@@ -349,20 +357,20 @@ def check(server, directory):
             home()
             upload(str(server.evaluation / "papers/bert.pdf"), "pdf")
             expect(page.locator(".job-title")).to_contain_text("Language Understanding")
-            expect(page.locator(".repo").first).to_contain_text("本地静态快照")
+            expect(page.locator(".repo").first).to_contain_text("已缓存")
             shot("repo", True)
             click("获取并检查仓库")
             expect(page.locator(".work")).to_contain_text(
-                "分析报告已生成", timeout=45000
+                "本地基础分析报告", timeout=45000
             )
             shot("inspection", True)
             with page.expect_download() as dl:
-                page.get_by_text("分析报告 · Word", exact=True).first.click()
+                page.locator(".report-links").get_by_text("Word", exact=True).click()
             assert dl.value.path().read_bytes().startswith(b"PK")
             checks.append("真实 BERT PDF、固定快照静态检查和 Word 文件下载")
             home()
             upload(str(server.evaluation / "papers/resnet.pdf"), "pdf")
-            expect(page.locator(".work")).to_contain_text("未找到候选")
+            expect(page.locator(".work")).to_contain_text("没有找到代码仓库")
             click("指定仓库")
             page.locator("dialog input").fill(
                 "https://github.com/KaimingHe/deep-residual-networks"
@@ -370,7 +378,7 @@ def check(server, directory):
             click("加入候选")
             click("获取并检查仓库")
             expect(page.locator(".work")).to_contain_text(
-                "分析报告已生成", timeout=45000
+                "本地基础分析报告", timeout=45000
             )
             with page.expect_download() as dl:
                 page.locator("aside details").last.locator("summary").click()
@@ -435,7 +443,16 @@ def main():
         patch.object(model, "_root", return_value=Path(tmp) / "private"),
         patch.object(service, "_session", None),
         patch.object(service, "_verified", ""),
-        Studio(0, root=Path(tmp)) as server,
+        patch.object(
+            windows, "inventory", return_value=windows.Inventory(windows=False)
+        ),
+        Studio(
+            0,
+            root=Path(tmp),
+            evaluation=Path(
+                os.getenv("STUDIO_TEST_EVALUATION", Path(tmp) / "examples")
+            ),
+        ) as server,
     ):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

@@ -1,4 +1,7 @@
+import { experimentChoices } from "./experiments.js";
+import { repositories, localReport } from "./reading.js";
 import { seriesEntry } from "./series.js";
+import { recoveryPage, progressText } from "./recovery.js";
 import {
   esc,
   icon,
@@ -18,6 +21,7 @@ const labels = {
   send: "确认发送",
   plan: "生成复现计划",
   environment: "生成环境配置",
+  repair: "授权模型修复",
   build: "确认构建",
   run: "确认执行",
   finish: "保存并结束",
@@ -117,101 +121,58 @@ function sidebar(j) {
  ${detail("文件下载", files.map((f) => `<a class="file" href="/api/jobs/${j.id}/files/${esc(f)}" download>${esc(fileLabel[f] || f.replace("revision-", "计划版本 "))} ${icon("download")}</a>`).join(""), false)}
  </aside>`;
 }
-function repos(j) {
-  const items = j.candidates;
-  return `<div class="spread"><h2>选择代码仓库</h2><button class="link" data-click="rename">${icon("pencil")}校正标题</button></div>
- ${note(j.repo_warning, "warn")}
- ${
-   items.length
-     ? `<div class="choices">${items
-         .map(
-           (item, i) => `<label class="option">
- <input name="candidate" type="radio" value="${esc(item.url)}" ${i ? "" : "checked"}>
- <span class="repo"><strong>${esc(item.url.replace("https://github.com/", ""))}</strong><small>${j.cached?.[item.url] ? "本地静态快照 · " + esc(j.cached[item.url].slice(0, 8)) : "联网获取 · GitHub"}</small>
- <small>${item.notes === "手动指定，未核实来源" ? "手动指定" : item.evidence?.some((e) => e.kind === "paper") ? "论文中提供了这个链接，请核对仓库用途。" : "搜索候选，请核对作者和项目介绍。"}</small>
- ${item.evidence?.[0]?.quote ? `<span class="quote">${esc(item.evidence[0].quote)}</span>` : ""}</span>
- ${external(item.url, "查看")}</label>`,
-         )
-         .join("")}</div>`
-     : note("未找到候选，可以指定仓库、联网检索或只生成论文报告。")
- }
- <div class="row repo-tools">${j.prompt.actions.includes("search") ? btn("search", "联网搜索 GitHub", "secondary", "search") : ""}
- <button data-click="manual" class="secondary">${icon("plus")}指定仓库</button></div>
- ${j.excerpt ? detail("论文文本摘录", raw(j.excerpt)) : ""}
- <div class="actions">${items.length ? btn("choose") : ""}${btn("finish", "仅生成分析报告", "secondary", "file-text")}</div>`;
-}
-export function selected(j, id) {
-  const p = j.plan;
-  const c = p.experiment_candidates?.find((c) => c.candidate_id === id) || p;
-  const mode =
-    c.dataset_plan ?? (c.dataset === p.dataset ? p.dataset_plan : null);
-  const data = {
-    local: "本地文件",
-    download: "联网下载",
-    repository: "随仓库提供",
-  }[mode?.mode];
-  const evidence = c.metric.evidence
-    .map((e) => [e.locator, e.quote].filter(Boolean).join(" · "))
-    .join("\n");
-  return `<div class="choice-summary"><div>
- ${facts([
-   ["数据", c.dataset || "未说明"],
-   ["来源", data],
-   ["所需文件", mode?.filename || mode?.expected_files?.join(", ")],
-   ["下载地址", mode?.source_url],
-   ["配置", [c.model, c.configuration].filter(Boolean).join(" · ")],
-   ["论文目标", targetText(c.metric)],
-   ["相对容差", j.trial ? "试跑不作达标判定" : percent(p.tolerance_relative)],
-   ["来源位置", evidence],
- ])}</div>
- </div>${note(c.recommendation_reason || p.selection_reason)}
- ${note([...(c.risks || []), ...(p.requires_human_approval || [])].join(" "), "warn")}`;
-}
-function plans(j) {
-  const p = j.plan;
-  const list = p.experiment_candidates?.length
-    ? p.experiment_candidates
-    : [{ ...p, candidate_id: "default" }];
-  const previous = p.selected_experiment_id;
-  const checked =
-    list.find((c) => c.candidate_id === previous)?.candidate_id ||
-    list[0].candidate_id;
-  const editable = j.prompt.actions.includes("revise");
-  return `<div class="spread"><h2>${j.trial?"确认单轮试跑":"选择实验"}</h2>${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
- ${j.trial ? note("预设计划 · 依据作者仓库与论文整理，不使用模型服务。") : ""}
- <div class="choices">${list
-   .map(
-     (c, i) => `<label class="option">
- <input type="radio" name="candidate" value="${esc(c.candidate_id)}" ${c.candidate_id === checked ? "checked" : ""}>
- <span><strong>${esc(c.experiment_name)}</strong>
- ${`<small>${esc([c.dataset, targetText(c.metric)].filter(Boolean).join(" · "))}</small>`}</span></label>`,
-   )
-   .join("")}</div>
- <div id="chosen">${selected(j, checked)}</div>
- ${detail(
-   "计划与判据",
-   facts([
-     ["容差依据", p.tolerance_reason],
-     ["成功条件", p.success_definition],
-     ["步骤", p.steps.map((s) => s.goal).join("\n")],
-   ]),
- )}
- <div class="actions confirm">${btn("approve", j.source === "import" ? "保存所选计划" : "确认实验", "primary", "check")}
- <span class="muted">${j.source === "import" ? "仅保存，不执行" : "确认后仍可在构建前停止"}</span></div>`;
-}
 function review(j) {
   const p = j.prompt;
-  if (p.actions.includes("manual")) return repos(j);
-  if (p.actions.includes("approve")) return plans(j);
+  if (p.actions.includes("manual")) return repositories(j, btn);
+  if (p.actions.includes("approve")) return experimentChoices(j, btn);
+  if (p.actions.includes("entry"))
+    return `<h2>核对实验入口</h2>
+    <p class="sub">${esc(p.text)}</p>
+    <div class="choices">${j.launches
+      .map(
+        (
+          c,
+        ) => `<label class="option"><input type="radio" name="candidate" value="${esc(c.index)}">
+    <span><strong>${esc(c.args.join(" "))}</strong><small>目录　${esc(c.folder)}</small>${c.chain ? `<small>${esc(c.chain)}</small>` : ""}</span></label>`,
+      )
+      .join("")}</div>
+    <div class="actions">${btn("entry", "选择此入口")}${btn("skip_entry", "跳过实验命令", "secondary")}</div>`;
   const ex = p.actions.includes("run") ? j.execution : null;
-  return `<h2>${esc(j.stage)}</h2><p class="question">${esc(p.text)}</p>
- ${p.actions.includes("build") ? detail("构建内容", raw(j.dockerfile), true) : ""}
+  const building = p.actions.includes("build");
+  const heading = building
+    ? "核对构建方案"
+    : p.actions.includes("repair")
+      ? "构建未通过，是否尝试修复？"
+      : p.actions.includes("environment")
+        ? "准备实验环境"
+        : j.stage;
+  return `<h2>${esc(heading)}</h2><p class="question">${esc(p.text)}</p>
+ ${
+   building || p.actions.includes("environment")
+     ? facts([
+         ["已选实验", j.plan?.experiment_name],
+         ["代码仓库", j.checkout?.project],
+         ["本地版本", j.checkout?.revision?.slice(0, 12)],
+       ])
+     : ""
+ }
+ ${building && j.build_conditions?.length ? note(j.build_conditions.join(" · "), "warn") : ""}
+ ${building ? detail("构建内容", raw(j.dockerfile), true) : ""}
  ${
    ex
      ? facts([
          ["工作目录", ex.subdir],
-         ["数据集", ex.dataset?.name || "无需单独准备"],
-         ["数据来源", ex.dataset ? ex.dataset.source_url || "本地文件" : null],
+         ["数据集", ex.dataset?.name || j.plan?.dataset || "无需单独准备"],
+         ["文件核对", ex.data_check?.label],
+         [
+           "数据来源",
+           ex.dataset
+             ? ex.dataset.source_url ||
+               (ex.data_check?.state === "found"
+                 ? "确认后优先复用已核对的仓库文件"
+                 : "本地文件")
+             : null,
+         ],
          [
            "准备位置",
            ex.dataset
@@ -247,7 +208,7 @@ function review(j) {
      : ""
  }
  ${p.actions.includes("answer") ? `<textarea id="reply" aria-label="回答" maxlength="3000" rows="4" placeholder="输入回答"></textarea>` : ""}
- <div class="actions">${p.actions.map((a) => btn(a, a === "run" && !ex?.runner ? "仅准备数据" : labels[a], a === "finish" ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
+ <div class="actions">${p.actions.map((a) => btn(a, a === "run" && !ex?.runner ? "仅准备数据" : a === "run" && !ex?.command?.length ? "仅检查启动及数据" : labels[a], a === "finish" ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
 }
 function metrics(r, imported) {
   const comparisons = r.verdict?.comparisons ?? [];
@@ -290,25 +251,66 @@ function trialResults(j) {
   const run = r.experiment_run;
   const check = j.ndp_check;
   const success = run?.status === "success" && run.exit_code === 0;
-  const measured = success && check?.epochs === 1 && Number.isFinite(check.mse) && check.mse >= 0;
-  const failure = r.stages.find(s => s.status === "failed");
-  const title = measured ? "单轮试跑完成" : success ? "训练已结束，未取得有效测试值" : "单轮试跑未完成";
+  const measured =
+    success &&
+    check?.epochs === 1 &&
+    Number.isFinite(check.mse) &&
+    check.mse >= 0;
+  const failure = r.stages.find((s) => s.status === "failed");
+  const title = measured
+    ? "单轮试跑完成"
+    : success
+      ? "训练已结束，未取得有效测试值"
+      : "单轮试跑未完成";
   const links = ["ndp", "ndp_mse", "ndp_stdout", "ndp_stderr"]
-    .filter(key => j.files.includes(key))
-    .map(key => `<a class="secondary" download href="/api/jobs/${j.id}/files/${key}">${icon("download")}${fileLabel[key]}</a>`).join("");
+    .filter((key) => j.files.includes(key))
+    .map(
+      (key) =>
+        `<a class="secondary" download href="/api/jobs/${j.id}/files/${key}">${icon("download")}${fileLabel[key]}</a>`,
+    )
+    .join("");
   return `<div class="outcome"><h2>${title}</h2>
-    <p>一维正弦回归 · CPU · ${run ? stageStatus[run.status] : "实验未启动"}${run?.exit_code != null ? " · 退出码 "+run.exit_code : ""}</p></div>
-    ${measured ? `<div class="numbers trial-values"><div><small>测试集 MSE</small><strong>${num(check.mse)}</strong></div>
+    <p>一维正弦回归 · CPU · ${run ? stageStatus[run.status] : "实验未启动"}${run?.exit_code != null ? " · 退出码 " + run.exit_code : ""}</p></div>
+    ${
+      measured
+        ? `<div class="numbers trial-values"><div><small>测试集 MSE</small><strong>${num(check.mse)}</strong></div>
     <div><small>训练轮数</small><strong>1</strong></div>
     <div><small>容器用时</small><strong>${num(run.duration_seconds)} 秒</strong></div></div>`
-      : note(failure?.message || run?.error_summary || check?.issue || "没有有效的本次运行记录。", "warn")}
+        : note(
+            failure?.message ||
+              run?.error_summary ||
+              check?.issue ||
+              "没有有效的本次运行记录。",
+            "warn",
+          )
+    }
     ${measured ? seriesEntry(j) : ""}
     ${note("单轮试跑只验证训练和测试流程，不判定是否达标。")}
-    ${facts([["数据集","490 条训练曲线，10 条测试曲线"],["实测来源",measured?check.file:null],
-    ["论文参考","MSE 0.0209 ± 0.0012（均值 ± 标准误）"],["测试取点","仓库默认取 1 至 10 个点并包含首点，论文附录 G.1 规定随机取 10 个点。"]])}
-    ${detail("运行详情",facts([["命令",run?.command?.join(" ")],["仓库版本",j.commit],["指标原值",measured?String(check.mse):null]])+
-      r.stages.filter(s=>["smoke_test","experiment"].includes(s.stage)).map(s=>`<div class="stage"><strong>${s.stage==="smoke_test"?"启动检查":"实验执行"}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`).join(""))}
-    ${links?`<div class="actions">${links}</div>`:""}`;
+    ${facts([
+      ["数据集", "490 条训练曲线，10 条测试曲线"],
+      ["实测来源", measured ? check.file : null],
+      ["论文参考", "MSE 0.0209 ± 0.0012（均值 ± 标准误）"],
+      [
+        "测试取点",
+        "仓库默认取 1 至 10 个点并包含首点，论文附录 G.1 规定随机取 10 个点。",
+      ],
+    ])}
+    ${detail(
+      "运行详情",
+      facts([
+        ["命令", run?.command?.join(" ")],
+        ["仓库版本", j.commit],
+        ["指标原值", measured ? String(check.mse) : null],
+      ]) +
+        r.stages
+          .filter((s) => ["smoke_test", "experiment"].includes(s.stage))
+          .map(
+            (s) =>
+              `<div class="stage"><strong>${s.stage === "smoke_test" ? "启动检查" : "实验执行"}</strong><span>${stageStatus[s.status]}</span><p>${esc(s.message)}</p></div>`,
+          )
+          .join(""),
+    )}
+    ${links ? `<div class="actions">${links}</div>` : ""}`;
 }
 function results(j) {
   if (j.trial) return trialResults(j);
@@ -329,7 +331,9 @@ function results(j) {
           (c.target?.unit || "") !== (c.observation.unit || ""),
       ));
   const heading =
-    j.ndp_check?.mse != null && run?.status === "success" && run?.exit_code === 0
+    j.ndp_check?.mse != null &&
+    run?.status === "success" &&
+    run?.exit_code === 0
       ? "已取得单次测试结果，论文结论待核对"
       : uncertain
         ? "暂时无法判断" +
@@ -356,6 +360,7 @@ function results(j) {
  `;
 }
 function report(j) {
+  if (j.analysis && j.files.includes("markdown")) return localReport(j);
   const i = j.inspection;
   return `<h2>${j.plan ? "复现计划已保存" : j.analysis ? "分析报告已生成" : "本轮处理已结束"}</h2>
  ${j.repository ? external(j.repository, j.repository) : ""}${j.commit ? detail("仓库版本", raw(j.commit)) : ""}
@@ -408,7 +413,7 @@ function pipeline(j) {
   return `<ol class="pipeline">${steps.map((s, n) => `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}><b>${n + 1}</b>${s}</li>`).join("")}</ol>`;
 }
 function nextStep(j, setup) {
-  if (active(j) || !j.checkpoint || j.result) return "";
+  if (active(j) || !j.checkpoint || j.result || j.recovery) return "";
   const key = j.checkpoint;
   const label = {
     example: "重新获取论文",
@@ -416,16 +421,14 @@ function nextStep(j, setup) {
     analysis: "生成复现计划",
     environment: "准备实验环境",
     review: "继续确认计划",
-    build: "核对构建内容",
+    build: "检查环境并查看构建方案",
     execution: "核对实验并继续",
   }[key];
   const required =
     setup &&
-    (!j.trial && !setup.model.ready
-      ? "需要连接模型服务"
-      : ["build", "execution"].includes(key) && !setup.system.ready
-        ? setup.system.message
-        : "");
+    (!j.trial && !setup.model.ready && !["build", "execution"].includes(key)
+      ? "连接后可生成复现计划"
+      : "");
   const ref =
     j.reference && !j.plan
       ? `<h3>示例实验 · ${esc(j.reference.experiment)}</h3>${facts([
@@ -436,16 +439,17 @@ function nextStep(j, setup) {
       : "";
   return `<section class="setup-inline">${ref}
  <div class="actions">
- ${j.sample==="ndp"&&j.reference&&key==="analysis"?`<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>`:""}
- ${required ? `<a class="secondary" href="#/settings/${j.id}">${icon("sliders-horizontal")}准备${!j.trial&&!setup.model.ready ? "模型服务" : "运行环境"}</a><span class="muted">${j.trial?"":label+" · "}${esc(required)}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
- ${!required && !j.trial && j.status==="error" && ["analysis","review","environment"].includes(key)?`<a class="link" href="#/settings/${j.id}">${icon("sliders-horizontal")}修改模型设置</a>`:""}
+ ${j.sample === "ndp" && j.reference && key === "analysis" ? `<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>` : ""}
+ ${required ? `<a class="${j.sample === "ndp" && key === "analysis" ? "secondary" : "primary"}" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}连接模型服务</a><span class="muted">${key === "analysis" ? "下一步可生成复现计划" : label + "需要模型服务"}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
+ ${!required && !j.trial && j.status === "error" && ["analysis", "review", "environment"].includes(key) ? `<a class="link" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}修改模型设置</a>` : ""}
  <a class="link" href="#/">稍后继续</a></div></section>`;
 }
 export function jobPage(j, setup) {
   let body;
-  if (j.status === "waiting") body = review(j);
+  if (j.recovery) body = recoveryPage(j, setup);
+  else if (j.status === "waiting") body = review(j);
   else if (active(j))
-    body = `<h2 class="row">${icon("loader-circle")} ${j.status === "stopping" ? "正在等待当前步骤结束" : esc(j.stage)}</h2><p class="sub">${esc(j.events.at(-1)?.text)}</p>`;
+    body = `<h2 class="row">${icon("loader-circle")} ${j.status === "stopping" ? "正在等待当前步骤结束" : esc(j.stage)}</h2><p class="sub" role="status">${esc(j.events.at(-1)?.text)}</p>${j.build_progress && j.checkpoint === "build" ? `<p class="muted">${progressText(j.build_progress)}</p>` : ""}`;
   else if (j.status !== "finished")
     body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
   else body = j.result ? results(j) : report(j);

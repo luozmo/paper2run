@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 from types import SimpleNamespace
@@ -148,6 +149,14 @@ def mock_team(tmp_path, monkeypatch):
     def fake_build(path, tag):
         data.builds.append((path / "Dockerfile").read_text(encoding="utf-8"))
         (path / "build.log").write_text("fixture build", encoding="utf-8")
+        if len(data.builds) <= getattr(data, "failed_builds", 0):
+            return EnvironmentBuildResult(
+                status="failed",
+                image_tag=tag,
+                exit_code=1,
+                log_path="build.log",
+                error_summary="fixture build failed",
+            )
         return EnvironmentBuildResult(
             status="success", image_tag=tag, exit_code=0, log_path="build.log"
         )
@@ -170,10 +179,17 @@ def mock_team(tmp_path, monkeypatch):
             )
 
         monkeypatch.setattr(team.cli.DockerSandboxRunner, "run", fake_run)
+
+    def start_fixture(job):
+        folder = job.directory / "repositories" / "studio-fixture"
+        context.repository_path = shutil.copytree(repository, folder)
+        job.update(repository=REPO, folder=folder.name)
+        team.plan_and_run(job, agent, context, "fixture paper text")
+
     data.job = Jobs(tmp_path / "jobs").start(
         "fixture",
         "Fixture",
-        lambda job: team.plan_and_run(job, agent, context, "fixture paper text"),
+        start_fixture,
     )
     yield data
     if data.job.snapshot()["status"] in ("waiting", "running"):
@@ -290,21 +306,24 @@ def test_stop_when_waiting_to_review(mock_team):
 
 def test_environment_human_response_and_updated_file(mock_team):
     data = mock_team
+    data.failed_builds = 1
     data.actions = [
         {"action": "ask_human", "question": "Continue?"},
         {"action": "write_file", "path": "Dockerfile", "content": "FROM python:3.11"},
     ]
     _build(data)
+    _reply(data.job, "repair")
     assert _at(data.job, "waiting")["prompt"]["text"] == "Continue?"
     _reply(data.job, "answer", "continue build")
     updated = _at(data.job, "waiting")
     assert "continue build" in data.turns[-1][1]
+    assert len(data.turns) == 4
     assert "python:3.11" in updated["dockerfile"]
-    assert not data.builds
+    assert len(data.builds) == 1
     _reply(data.job, "build")
     _reply(data.job, "finish")
     _at(data.job, "finished")
-    assert len(data.builds) == 1
+    assert len(data.builds) == 2
     assert not data.commands
 
 
@@ -337,12 +356,14 @@ def test_explicit_end_before_plan(mock_team):
 
 
 def test_stop_during_human_question(mock_team):
+    mock_team.failed_builds = 1
     mock_team.actions = [{"action": "ask_human", "question": "Continue?"}]
     _build(mock_team)
+    _reply(mock_team.job, "repair")
     _at(mock_team.job, "waiting")
     mock_team.job.stop()
     _at(mock_team.job, "stopped")
-    assert not mock_team.builds
+    assert len(mock_team.builds) == 1
 
 
 @pytest.mark.parametrize("log", ["score-B=0.76", "unrelated=0.8"])
@@ -405,7 +426,11 @@ def test_ui_http_plan_and_download(mock_team, monkeypatch, tmp_path):
 
     monkeypatch.setattr(model, "agent_kwargs", lambda: {"runner": fake_extract})
     monkeypatch.setattr(
-        GitHubRepoDiscovery, "acquire", lambda self, *, repo_url: data.repository
+        GitHubRepoDiscovery,
+        "acquire",
+        lambda self, *, repo_url: shutil.copytree(
+            data.repository, self.repository_root / "studio-fixture"
+        ),
     )
     with pymupdf.open() as pdf:
         page = pdf.new_page()

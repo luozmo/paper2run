@@ -16,11 +16,12 @@ from pydantic import ValidationError
 
 from app.config import ARTIFACTS_DIR
 
-from . import papers, team
+from . import papers, recovery, team
 from .evaluation.cases import CASES
 from .jobs import Conflict, Jobs, public
 from .provision.manager import Setup
 from .provision.model_support import compat, service
+from .restore import Restore
 from .series import Series, eligible
 
 WEB = Path(__file__).parent / "web"
@@ -163,6 +164,7 @@ class Studio(ThreadingHTTPServer):
             ) from None
         self.jobs = Jobs(root)
         self.series = Series(self.jobs)
+        self.restore = Restore(self.jobs)
         self.evaluation = evaluation
         self.setup = Setup(self.jobs.root)
         self.authorities = {
@@ -322,9 +324,17 @@ class Handler(BaseHTTPRequestHandler):
                 snapshot = job.snapshot()
                 files = outputs(job)
                 if not match[2]:
+                    if problem := recovery.view(snapshot, job):
+                        snapshot["recovery"] = problem
                     if eligible(snapshot):
                         snapshot["series"] = self.server.series.list(job)
                     return self.respond({**snapshot, "files": list(files)})
+                if match[2] == "diagnostics":
+                    return self.send_bytes(
+                        recovery.export(job),
+                        "application/json",
+                        filename="diagnostics.json",
+                    )
                 file = files[match[2]]
                 name = None if match[2] == "cover" else match[2] + file.suffix
                 return self.send_bytes(
@@ -361,6 +371,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         jobs = self.server.jobs
+        if path in {"/api/restore/choose", "/api/restore/apply"}:
+            data = json.loads(self.body(1024))
+            if not isinstance(data, dict):
+                raise ValueError("无效的任务选择。")
+            if path.endswith("choose"):
+                if data:
+                    raise ValueError("请通过系统窗口选择旧工作台目录。")
+                return self.respond(self.server.restore.choose())
+            if set(data) != {"ticket"}:
+                raise ValueError("请从已核对的任务中选择。")
+            return self.respond(self.server.restore.apply(data["ticket"]))
         if path in {
             "/api/setup/model/list",
             "/api/setup/model/save",

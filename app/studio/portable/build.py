@@ -139,7 +139,7 @@ def core_file(name: str) -> bool:
 def studio_file(name: str) -> bool:
     return bool(
         re.fullmatch(
-            r"app/studio/(?:LUCIDE-LICENSE\.txt|"
+            r"app/studio/(?:(?:LUCIDE|MARKDOWN-IT)-LICENSE\.txt|"
             r"evaluation/ndp_report\.html|"
             r"web/[\w-]+\.(?:html|css|js|svg|png|woff2)|"
             r"(?:evaluation/|provision/(?:(?:model_support|windows)/)?)?"

@@ -244,7 +244,7 @@ def test_resume_same_task_after_restart(fake_resume, tmp_path, checkpoint):
         end = session.state("finished")
         assert end["id"] == key and not end.get("checkpoint")
         assert len(jobs.list()) == 1
-        assert data.extracts == 1 and len(data.turns) == 3
+        assert data.extracts == 1 and len(data.turns) == 2
         assert end["result"]["status"] == (
             "reproduced" if data.metrics else "incomplete"
         )

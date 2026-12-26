@@ -1,8 +1,8 @@
 import { esc, icon, when, sourceName, active, status } from "./ui.js";
 import { live, batchState } from "./series.js";
 
-const rowState=(j)=>j.series?batchState(j.series):j.status;
-const currentJob=(j)=>active(j)||live(j.series);
+const rowState = (j) => (j.series ? batchState(j.series) : j.status);
+const currentJob = (j) => active(j) || live(j.series);
 
 const next = (j) =>
   j.status === "waiting"
@@ -13,14 +13,21 @@ const next = (j) =>
         ? "打开任务"
         : "查看结果";
 function jobRow(j) {
-  if(j.series){
-    const r=j.series;
-    const state=rowState(j);
-    const label=r.status==="completed"?"已核验":r.status==="paused"?"已暂停":live(r)?"进行中":"已中断";
+  if (j.series) {
+    const r = j.series;
+    const state = rowState(j);
+    const label =
+      r.status === "completed"
+        ? "已核验"
+        : r.status === "paused"
+          ? "已暂停"
+          : live(r)
+            ? "进行中"
+            : "已中断";
     return `<a href="#/series/${j.id}/${r.id}" class="record">
     <span class="record-icon pdf">${icon("file-text")}</span>
-    <span class="record-label"><strong>${esc(j.title)}</strong><small>${r.origin==="import"?"历史实测":"正式实验"} · 一维正弦回归 · 已完成 ${r.completed} / 5 组</small></span>
-    <span class="status ${state}">${label}</span><time>${when(j.updated)}</time><span class="next">${state==="finished"?"查看结果":live(r)?"查看进度":"查看并继续"} ${icon("chevron-right")}</span></a>`;
+    <span class="record-label"><strong>${esc(j.title)}</strong><small>${r.origin === "import" ? "历史实测" : "正式实验"} · 一维正弦回归 · 已完成 ${r.completed} / 5 组</small></span>
+    <span class="status ${state}">${label}</span><time>${when(j.updated)}</time><span class="next">${state === "finished" ? "查看结果" : live(r) ? "查看进度" : "查看并继续"} ${icon("chevron-right")}</span></a>`;
   }
   return `<a href="#/job/${j.id}" class="record">
  <span class="record-icon ${j.source}">${icon(j.source === "import" ? "file-json" : "file-text")}</span>
@@ -56,7 +63,7 @@ export function home(data) {
  }`;
 }
 export function historyPage(data) {
-  return `<div class="page-title spread"><h1>任务记录</h1><div class="row"><button class="secondary" data-click="import">${icon("file-input")}导入记录</button><a href="#/" class="primary">${icon("plus")}新建任务</a></div></div>
+  return `<div class="page-title spread"><h1>任务记录</h1><div class="row history-tools"><button class="secondary" data-click="restore">${icon("folder-open")}接续旧任务</button><button class="secondary" data-click="import">${icon("file-input")}导入记录</button><a href="#/" class="primary">${icon("plus")}新建任务</a></div></div>
  <div class="row filters"><label class="search">${icon("search")}<input type="search" placeholder="搜索论文或实验" id="query" aria-label="搜索论文或实验"></label>
  <select id="filter" aria-label="筛选状态"><option value="">全部状态</option><option value="waiting">等待确认</option><option value="paused">已暂停</option><option value="running">进行中</option><option value="finished">已保存或结束</option><option value="problem">失败或中断</option><option value="stopped">已停止</option></select></div>
  <div id="records">${filtered(data.jobs)}</div>`;

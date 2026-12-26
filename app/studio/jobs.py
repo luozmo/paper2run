@@ -149,7 +149,10 @@ class Job:
                 or len(value) > 3000
             ):
                 raise ValueError("请选择当前可用的操作，内容限 3000 字。")
-            if action in {"choose", "approve"} and value not in prompt["options"]:
+            if (
+                action in {"choose", "approve", "entry"}
+                and value not in prompt["options"]
+            ):
                 raise ValueError("请从当前候选中选择。")
             if action in {"answer", "revise", "rename", "manual"} and not value.strip():
                 raise ValueError("请先填写内容。")

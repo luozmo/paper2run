@@ -20,8 +20,9 @@ from app.reproduction import (
 )
 from scripts import run_paper as cli
 
-from . import ndp
-from .jobs import Job, public, save_json
+from . import experiments, ndp, recovery, repository
+from .jobs import Job, save_json
+from .repair import StudioRepair
 
 
 def capacity():
@@ -88,6 +89,7 @@ def review(job: Job, agent, context, text: str, *, draft=None):
             ["approve"] + (["revise"] if revision < 4 else []),
             options=ids or ["default"],
             plan=doc,
+            experiment_notes=experiments.overview(plan, context.repository_path),
             revision=revision,
             checkpoint="review",
         )
@@ -122,6 +124,8 @@ def _checked_build(job: Job, approved: str, build):
             if choice["action"] == "finish":
                 raise HumanReviewCancelled("已停止构建")
             approved = current
+        if (path / "Dockerfile").read_text(encoding="utf-8") != approved:
+            raise RuntimeError("确认期间构建文件发生变化，请重新核对。")
         job.log("环境构建", "正在构建镜像，请等待本次 Docker 操作结束。")
         return build(path, tag)
 
@@ -227,10 +231,15 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
     if resuming in {"environment", "build", "execution"}:
         try:
             plan = ReproductionPlan.model_validate_json(
-                (job.workspace / "planning/reproduction_plan.json").read_bytes()
+                repository.task_file(
+                    job, "planning", "reproduction_plan.json"
+                ).read_bytes()
             )
         except (OSError, ValueError) as exc:
-            raise ValueError("已确认的计划丢失或无法读取，请重新创建任务。") from exc
+            job.update(blocker="environment")
+            raise ValueError(
+                "已确认的实验计划丢失或无法读取，请先恢复原计划文件。"
+            ) from exc
     else:
         draft = (
             ReproductionPlan.model_validate(job.state["plan"])
@@ -245,14 +254,30 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
         job.log("实验执行", "已读取保存的实验规格。等待重新确认，尚未启动实验。")
         return _execute(job, agent, context, plan, tag, saved_spec=spec, setup=setup)
     if resuming == "build":
-        env = EnvironmentPlan.model_validate_json(
-            (path / "environment_plan.json").read_bytes()
-        )
+        try:
+            env = EnvironmentPlan.model_validate_json(
+                repository.task_file(
+                    job, "environment", "environment_plan.json"
+                ).read_bytes()
+            )
+            repository.task_file(job, "environment", "Dockerfile")
+        except (OSError, ValueError) as exc:
+            job.update(blocker="environment")
+            raise ValueError(
+                "保存的环境方案或 Dockerfile 缺失、损坏或位置不符。请恢复原文件。"
+            ) from exc
     else:
+        ready = setup is not None and recovery.local_ready(job, setup, required=False)
+        hint = (
+            "本机运行环境已就绪。"
+            if ready
+            else "可先生成方案，构建前再核对本机运行条件。"
+        )
         if (
             job.ask(
                 "环境计划",
-                "生成运行环境方案会调用模型，可能产生费用。",
+                hint
+                + "生成运行环境方案会调用模型，可能产生费用。本步不会构建镜像或训练。",
                 ["environment", "finish"],
             )["action"]
             == "finish"
@@ -265,63 +290,126 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
             repository_inspection=context.report.repo_inspection,
             output_dir=path,
         )
-    job.update(checkpoint="build")
-    doc = (path / "Dockerfile").read_text(encoding="utf-8")
-    available = capacity()
-    if setup is not None:
-        if not setup.view(refresh=True)["system"]["ready"]:
-            job.log("等待准备", "环境方案已保存，请准备实验运行环境。", dockerfile=doc)
+    job.update(checkpoint="build", blocker=None)
+    try:
+        if not _prepare_image(job, agent, context, plan, tag, env, path, setup):
             return
+    except repository.RepositoryProblem:
+        job.update(blocker="repository")
+        raise
+    _execute(job, agent, context, plan, tag, env=env, setup=setup)
+
+
+def _prepare_image(job, agent, context, plan, tag, env, path, setup):
+    repo, checkout = repository.verify(
+        job, selected=plan.repository_url, expected=context.repository_path
+    )
+    if job.state.get("plan") != plan.model_dump(mode="json"):
+        job.update(blocker="environment")
+        raise ValueError("已确认的实验与保存的计划不一致，未启动构建。")
+    repository.verify_context(
+        job, repo, env.build_context, plan.repository_url, checkout
+    )
+    doc = (path / "Dockerfile").read_text(encoding="utf-8")
+    job.update(checkout=checkout, dockerfile=doc)
+    if setup is not None:
+        if not recovery.local_ready(job, setup):
+            return False
         _docker_path(setup)
-    elif not available["docker"]:
+    elif not capacity()["docker"]:
         job.log(
-            "环境计划", "配置已保存。当前未检测到 Docker，未构建镜像。", dockerfile=doc
+            "环境计划",
+            "环境方案已保存。尚未连接 Docker，未构建镜像。",
+            blocker="connection",
         )
-        return
+        return False
+    job.log(
+        "环境预检",
+        "已核对任务仓库与构建路径。"
+        + (
+            "本地检出 " + checkout["revision"][:12]
+            if checkout["kind"] == "git"
+            else "代码归档 " + (checkout["revision"][:12] or "（无完整提交记录）")
+        ),
+    )
     reply = job.ask(
         "环境计划",
-        "准备实验环境会下载镜像、执行构建并可能调用付费模型。请先确认来源和配置。",
+        "确认后核对基础镜像，本地缺失时才下载，并构建实验环境。训练和模型修复另行确认。",
         ["build", "finish"],
         dockerfile=doc,
+        build_conditions=env.requires_human_approval,
     )
     if reply["action"] == "finish":
-        return
+        return False
+    if setup is not None and not recovery.local_ready(job, setup, force=True):
+        return False
 
-    job.log("环境构建", "检查基础镜像")
+    def check_files():
+        repository.verify_context(
+            job, repo, env.build_context, plan.repository_url, checkout
+        )
+        if (
+            EnvironmentPlan.model_validate_json(
+                (path / "environment_plan.json").read_bytes()
+            )
+            != env
+        ):
+            raise repository.RepositoryProblem("环境配置在确认后发生变化，请重新核对。")
+
+    check_files()
+    if (path / "Dockerfile").read_text(encoding="utf-8") != doc:
+        job.update(blocker="environment")
+        raise ValueError("构建内容在确认后发生变化，未执行构建。")
+    job.log("环境构建", "正在核对本地基础镜像", build_progress={})
+    recovery.preserve_previous(path)
     check = cli.preflight_base_image(
         base_image=env.base_image,
         environment_dir=path,
         progress=lambda line: job.log("环境构建", line),
     )
-
+    if check.status == "unavailable":
+        job.update(
+            blocker="base",
+            build_progress={"base": check.status, "builds": 0, "calls": 0},
+        )
+        raise RuntimeError(recovery.CAUSES["base"])
+    session = StudioRepair(job, repo, checkout, agent, check)
+    job.log("环境构建", recovery.BASE[check.status], build_progress=session.counts())
     repair = cli.EnvironmentRepairAgent(
-        reasoner=_reasoner(job, agent),
+        reasoner=session,
         human_responder=_responder(job),
-        progress=job.log,
+        prompt_loader=session,
+        progress=session.progress,
     )
-    repair.build_tool = _checked_build(job, doc, repair.build_tool)
+    original = repair.build_tool
+
+    def guarded(folder, image):
+        check_files()
+        return session.build(original, folder, image)
+
+    repair.build_tool = _checked_build(job, doc, guarded)
     result = repair.run(
         environment_plan=env,
         environment_dir=path,
         image_tag=tag,
         session_id=f"{job.directory.name}-environment-repair",
-        repository_path=context.repository_path,
+        repository_path=repo,
         repository_inspection=context.report.repo_inspection,
         experiment_comparison=context.report.experiment_comparison,
         base_image_preflight=check,
     )
     job.check()
-    if result.status == "needs_human":
-        job.log(
-            "人工确认",
-            f"环境未就绪，需人工处理。{result.summary}",
-            needs_human=public(result.summary),
-        )
-        return
     if result.status != "success":
-        raise RuntimeError(f"环境构建未完成。{result.summary}")
-    job.log("环境构建", "已构建镜像 " + tag)
-    _execute(job, agent, context, plan, tag, env=env, setup=setup)
+        cause = session.cause or "build_failed"
+        job.update(blocker=cause, build_progress=session.counts())
+        raise RuntimeError(session.detail or recovery.CAUSES[cause])
+    job.log(
+        "环境构建",
+        "已构建并核实实验镜像。",
+        blocker=None,
+        build_progress=session.counts(),
+    )
+    return True
 
 
 def _responder(job):
@@ -334,6 +422,8 @@ def _responder(job):
 def _reasoner(job, agent):
     def reason(prompt, workspace, session):
         job.check()
+        if agent is None:
+            raise RuntimeError("尚未连接模型，未发起修复请求。")
         return agent.run_agent_turn(prompt, workspace, session)
 
     return reason
@@ -416,14 +506,8 @@ def _execute(
                 spec.candidate_subdirs = []
                 spec.warnings = []
                 spec.device = "cpu"
-            elif hasattr(cli, "_review_command"):
-                cli._review_command(
-                    spec,
-                    minimal=False,
-                    confirm=human,
-                    agent=agent,
-                    workspace=job.workspace,
-                )
+            else:
+                experiments.choose_command(job, spec)
             if ndp.epochs(job, spec.experiment_command) and hasattr(
                 spec, "writable_copy"
             ):
@@ -450,6 +534,9 @@ def _execute(
             "timeout_seconds": spec.timeout_seconds,
             "warnings": getattr(spec, "warnings", []),
             "runner": modules.runner is not None,
+            "data_check": experiments.scan_data(
+                context.repository_path, plan.dataset_plan
+            ),
         }
         question = "确认后将准备数据、运行冒烟测试及实验命令。"
         if modules.runner is None:
@@ -467,6 +554,12 @@ def _execute(
             return
         if trial_check:
             trial_check()
+        elif spec.dataset_request:
+            total = experiments.reuse_data(
+                context.repository_path, job.workspace, plan, spec.dataset_request
+            )
+            if total:
+                job.log("数据准备", f"已在仓库中核对并复用 {total} 个数据文件。")
         if saved_spec is not None and modules.runner:
             job.log("实验执行", "核对本地镜像 " + tag)
             _require_image(_docker_path(setup), tag)
