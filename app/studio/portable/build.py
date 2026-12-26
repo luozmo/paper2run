@@ -140,6 +140,7 @@ def studio_file(name: str) -> bool:
     return bool(
         re.fullmatch(
             r"app/studio/(?:LUCIDE-LICENSE\.txt|"
+            r"evaluation/ndp_report\.html|"
             r"web/[\w-]+\.(?:html|css|js|svg|png|woff2)|"
             r"provision/model_support/(?:configure|store)\.ps1|"
             r"(?:evaluation/|provision/(?:(?:model_support|windows)/)?)?"

@@ -2,6 +2,7 @@ import { $, esc, icon, api, active, popup, notify } from "./ui.js";
 import { home, historyPage, filtered } from "./home.js";
 import { settings, permission } from "./settings.js";
 import { jobPage, selected } from "./task.js";
+import { live, seriesPage, prepareSeries, plotSeries } from "./series.js";
 
 let data,
   job,
@@ -14,9 +15,9 @@ const modal = $("#dialog"),
 async function route(refresh = false) {
   const token = ++epoch;
   clearTimeout(timer);
-  const [, path = "home", id] = location.hash.split("/");
+  const [, path = "home", id, batch] = location.hash.split("/");
   const name = path || "home";
-  const jobRoute = name === "job";
+  const jobRoute = name === "job" || name === "series";
   const mainNav = jobRoute ? "history" : name;
   const settingsLink = $('a[data-route="settings"]');
   settingsLink.href = jobRoute ? "#/settings/" + id : "#/settings";
@@ -31,11 +32,32 @@ async function route(refresh = false) {
       data = received;
     }
     if (jobRoute) {
-      const j = await api("jobs/" + id);
+      if (!/^[a-f0-9]{16}$/.test(id)) throw Error("无效的任务编号。");
+      const polling = refresh && name === "series" && job?.id === id
+        && job.series?.some((r) => r.id === batch);
+      const update = polling ? await api(`jobs/${id}/series/${batch}`) : null;
+      const j = update
+        ? {...job, series: job.series.map((r) => r.id === batch ? update.batch : r)}
+        : await api("jobs/" + id);
       if (token !== epoch) return;
-      if (refresh && job?.id === id && job.version === j.version) return;
+      if (update && job.series.find((r) => r.id === batch).version === update.batch.version) return;
+      if (!update && refresh && job?.id === id && job.version === j.version &&
+        job.series?.[0]?.version===j.series?.[0]?.version && job.series?.[0]?.id===j.series?.[0]?.id) return;
       if (job?.prompt?.id !== j.prompt?.id) modal.close();
       job = j;
+      if(name==="series"){
+        const record=j.series?.find(r=>r.id===batch);
+        if(!record)throw Error("未找到此实验，请从任务记录重新打开。");
+        const detail=record.status==="completed"?(update || await api(`jobs/${id}/series/${batch}`)):null;
+        if(token!==epoch)return;
+        const focused=refresh&&document.activeElement?.dataset.click;
+        const choosing=refresh&&document.activeElement?.id==="batch-choice";
+        page.innerHTML=seriesPage(j,record,detail?.report);
+        if(detail)plotSeries(detail.report);
+        if(focused==="series-pause")page.querySelector("[data-click=series-pause]")?.focus({preventScroll:true});
+        if(choosing)$("#batch-choice")?.focus({preventScroll:true});
+        document.title="正式实验 · "+j.title+" · Paper2Run";
+      }else{
       const capabilities =
         !active(j) &&
         j.checkpoint &&
@@ -47,6 +69,7 @@ async function route(refresh = false) {
       if (token !== epoch) return;
       page.innerHTML = jobPage(j, capabilities);
       document.title = j.title + " · Paper2Run";
+      }
     } else {
       job = null;
       if (name === "settings") {
@@ -68,10 +91,10 @@ async function route(refresh = false) {
     page.innerHTML = `<div class="empty"><h2>暂时无法打开</h2><p>${esc(e.message)}</p><button data-click="retry" class="secondary">${icon("rotate-ccw")}重试</button> <a class="link" href="#/">工作台</a></div>`;
     job = null;
   } finally {
-    if (token === epoch && job && active(job))
+    if (token === epoch && job && (active(job) || live(job.series?.find(r=>name!=="series"||r.id===batch))))
       timer = setTimeout(
         () => route(true),
-        job.status === "waiting" ? 2200 : 680,
+        job.series ? 1600 : job.status === "waiting" ? 2200 : 680,
       );
   }
 }
@@ -191,6 +214,21 @@ document.addEventListener("click", (e) => {
   const action = el.dataset.click;
   if (action === "close") return modal.close();
   if (action === "retry") return route();
+  if (action === "series-prepare") return perform(()=>prepareSeries(job, el.dataset.id));
+  if (action === "series-start") return perform(async()=>{
+    const id=el.dataset.job;
+    if(job?.id!==id)throw Error("任务已更换，请重新确认。");
+    const r=await api(`jobs/${id}/series/start`,{batch:el.dataset.id,ticket:el.dataset.ticket});
+    modal.close();
+    const hash=`#/series/${id}/${r.id}`;
+    if(location.hash===hash)await route();
+    else location.hash=hash;
+  });
+  if (action === "series-pause") return perform(async()=>{
+    const id=job.id;
+    await api(`jobs/${id}/series/pause`,{batch:el.dataset.id});
+    if(job?.id===id)await route(true);
+  });
   if (action === "restart") return perform(() => create(job.id + "/restart"));
   if (action === "default-storage") return saveDrives(null);
   if (action === "check-setup") return perform(() => route());
@@ -252,6 +290,7 @@ modal.addEventListener("submit", (e) => {
 });
 file.addEventListener("change", () => upload(file.files[0], file.dataset.kind));
 document.addEventListener("change", (e) => {
+  if (e.target.id==="batch-choice") location.hash=e.target.value;
   if (e.target.closest("#storage-form")) {
     const form = $("#storage-form");
     for (const option of form.querySelectorAll("select")) {

@@ -182,6 +182,7 @@ class Jobs:
         self.root.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, Job] = {}
         self.lock = threading.Lock()
+        self.series_owner: str | None = None
         for path in self.root.glob("*/state.json"):
             if not JOB_ID.fullmatch(
                 path.parent.name
@@ -207,12 +208,18 @@ class Jobs:
             rows = [j.snapshot(brief=True) for j in self.jobs.values()]
         return sorted(rows, key=lambda row: row["updated"], reverse=True)
 
+    def require_idle(self) -> None:
+        """Call under the same lock as the start or resume operation."""
+        if self.series_owner:
+            raise Conflict("已有正式实验正在运行。请等它完成，或先在实验页暂停。")
+        if any(job.state["status"] in ACTIVE for job in self.jobs.values()):
+            raise Conflict("已有任务进行中，请先完成或停止该任务。")
+
     def resume(self, job, version, target):
         with self.lock, job.gate:
             if job.state["version"] != version or not job.state.get("checkpoint"):
                 raise Conflict("进度已改变，请刷新后再试。")
-            if any(j.state["status"] in ACTIVE for j in self.jobs.values()):
-                raise Conflict("已有任务正在处理。请先保存或停止该任务。")
+            self.require_idle()
             job._save(status="running", prompt=None, error="", needs_human=None)
             threading.Thread(
                 target=job.run, args=(target,), daemon=True, name=job.directory.name
@@ -220,8 +227,7 @@ class Jobs:
 
     def start(self, source: str, title: str, target: Callable[[Job], None]) -> Job:
         with self.lock:
-            if any(job.state["status"] in ACTIVE for job in self.jobs.values()):
-                raise Conflict("已有任务进行中，请先完成或停止该任务。")
+            self.require_idle()
             key = uuid.uuid4().hex[:16]
             job = Job(
                 self.root / key,

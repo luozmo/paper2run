@@ -20,6 +20,7 @@ from . import papers, team
 from .evaluation.cases import CASES
 from .jobs import Conflict, Jobs, public
 from .provision.manager import Setup
+from .series import Series, eligible
 
 WEB = Path(__file__).parent / "web"
 MAX_PDF = 32 * 1024 * 1024
@@ -160,6 +161,7 @@ class Studio(ThreadingHTTPServer):
                 "此目录的工作台已经在运行。请使用原窗口，或先关闭原服务。"
             ) from None
         self.jobs = Jobs(root)
+        self.series = Series(self.jobs)
         self.evaluation = evaluation
         self.setup = Setup(self.jobs.root)
         self.authorities = {
@@ -246,9 +248,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.post(path)
             jobs = self.server.jobs
             if path == "/api/home":
+                rows = [j for j in jobs.list() if j["source"] != "quartet"]
+                for entry in rows:
+                    job = jobs.jobs[entry["id"]]
+                    if eligible(job.state) and (
+                        batches := self.server.series.list(job)
+                    ):
+                        entry["series"] = batches[0]
+                        entry["updated"] = max(entry["updated"], batches[0]["updated"])
+                rows.sort(key=lambda item: item["updated"], reverse=True)
                 return self.respond(
                     {
-                        "jobs": [j for j in jobs.list() if j["source"] != "quartet"],
+                        "jobs": rows,
                         "capacity": team.capacity(),
                         "samples": [
                             {
@@ -294,12 +305,24 @@ class Handler(BaseHTTPRequestHandler):
                             cache
                         )
                 return self.send_bytes(cache.read_bytes(), "image/png")
+            batch = re.fullmatch(
+                r"/api/jobs/([0-9a-f]{16})/series/([0-9a-f]{16})(?:/(csv|report|evidence|json))?",
+                path,
+            )
+            if batch:
+                job = jobs.jobs[batch[1]]
+                if batch[3]:
+                    data, media, name = self.server.series.file(job, batch[2], batch[3])
+                    return self.send_bytes(data, media, filename=name)
+                return self.respond(self.server.series.detail(job, batch[2]))
             match = re.fullmatch(r"/api/jobs/([0-9a-f]{16})(?:/files/([\w-]+))?", path)
             if match:
                 job = jobs.jobs[match[1]]
                 snapshot = job.snapshot()
                 files = outputs(job)
                 if not match[2]:
+                    if eligible(snapshot):
+                        snapshot["series"] = self.server.series.list(job)
                     return self.respond({**snapshot, "files": list(files)})
                 file = files[match[2]]
                 name = None if match[2] == "cover" else match[2] + file.suffix
@@ -337,6 +360,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         jobs = self.server.jobs
+        batch = re.fullmatch(
+            r"/api/jobs/([0-9a-f]{16})/series/(prepare|start|pause)", path
+        )
+        if batch:
+            job = jobs.jobs[batch[1]]
+            data = json.loads(self.body(1024))
+            if not isinstance(data, dict):
+                raise ValueError("请求无效。")
+            key = data.get("batch", "")
+            if not isinstance(key, str) or (
+                key and not re.fullmatch("[0-9a-f]{16}", key)
+            ):
+                raise ValueError("实验编号无效。")
+            if batch[2] == "prepare":
+                result = self.server.series.prepare(job, key)
+            elif batch[2] == "start":
+                result = self.server.series.start(job, key, data.get("ticket"))
+            else:
+                result = self.server.series.pause(job, key)
+            return self.respond(result)
         if path == "/api/setup/package":
             if "Transfer-Encoding" in self.headers:
                 raise ValueError("安装包大小未知。")

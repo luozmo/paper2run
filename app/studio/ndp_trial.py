@@ -135,7 +135,13 @@ def build(job, setup, root, tag, env):
     job.update(checkpoint="build", dockerfile=recipe)
     cache = root.parent / "ndp-cpu-wheels"
     info = ndp_wheels.inspect_cache(cache)
-    if not setup.view(refresh=True)["system"]["ready"]:
+    system = setup.view(refresh=True)["system"]
+    local_check = getattr(getattr(setup, "engine", None), "check_local", None)
+    if not system["ready"] and not (
+        system.get("action") == "check_docker"
+        and local_check
+        and local_check(lambda message: job.log("环境预检", message))
+    ):
         job.log("等待准备", "已保存单轮试跑计划，请先检查 Docker 连接。")
         return False
     answer = job.ask(

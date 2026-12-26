@@ -11,7 +11,7 @@ from pathlib import Path
 from . import actions, storage
 from .detect import Inventory, docker_bin, inventory
 
-__all__ = ["docker_bin", "perform", "probe"]
+__all__ = ["check_local", "docker_bin", "perform", "probe"]
 
 _DOCKER = "https://docs.docker.com/desktop/setup/install/windows-install/"
 _WSL = "https://learn.microsoft.com/zh-cn/windows/wsl/install"
@@ -206,6 +206,21 @@ def probe() -> dict:
             status="unknown", message="暂时读不到本机安装信息。请稍后重新检查。"
         )
         return snapshot
+
+
+def check_local(progress: actions.Progress) -> bool:
+    """A user-confirmed experiment can check the existing local engine in place."""
+    if not _LOCK.acquire(blocking=False):
+        return False
+    try:
+        item = inventory()
+        if _plan(item)["action"] != "check_docker" or not actions.local_endpoint(item):
+            return False
+        return _perform(item, "check_docker", progress)["ready"]
+    except (actions.StepError, OSError, ValueError, subprocess.SubprocessError):
+        return False
+    finally:
+        _LOCK.release()
 
 
 def _result(status: str, message: str, ok: bool = False) -> dict:

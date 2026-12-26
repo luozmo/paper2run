@@ -1,3 +1,4 @@
+import { seriesEntry } from "./series.js";
 import {
   esc,
   icon,
@@ -301,7 +302,8 @@ function trialResults(j) {
     <div><small>训练轮数</small><strong>1</strong></div>
     <div><small>容器用时</small><strong>${num(run.duration_seconds)} 秒</strong></div></div>`
       : note(failure?.message || run?.error_summary || check?.issue || "没有有效的本次运行记录。", "warn")}
-    ${note("论文表 1 汇总了 5 次独立训练，每次 30 轮。本次只验证一轮训练与测试流程，不判定是否达标。")}
+    ${measured ? seriesEntry(j) : ""}
+    ${note("单轮试跑只验证训练和测试流程，不判定是否达标。")}
     ${facts([["数据集","490 条训练曲线，10 条测试曲线"],["实测来源",measured?check.file:null],
     ["论文参考","MSE 0.0209 ± 0.0012（均值 ± 标准误）"],["测试取点","仓库默认取 1 至 10 个点并包含首点，论文附录 G.1 规定随机取 10 个点。"]])}
     ${detail("运行详情",facts([["命令",run?.command?.join(" ")],["仓库版本",j.commit],["指标原值",measured?String(check.mse):null]])+

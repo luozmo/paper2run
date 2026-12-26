@@ -43,24 +43,24 @@ code{font-size:12px;word-break:break-all}
 <header><strong>Paper2Run</strong><span>Neural ODE Processes · ICLR 2021</span></header>
 <main>
 <h1>一维正弦回归实测</h1>
-<p>5 个随机种子，每组训练 30 轮。每轮使用同一组权重测试两次，分别保留作者仓库默认结果与固定 10 点结果。</p>
+<p>5 个随机种子，每组训练 30 轮。每轮使用同一组权重测试两次，分别保留作者仓库默认结果与随机 10 点结果。</p>
 <div class="summary">
-<div><span class="ten">固定 10 点 · 末轮 MSE</span><strong id="ten"></strong></div>
+<div><span class="ten">随机 10 点 · 末轮 MSE</span><strong id="ten"></strong></div>
 <div><span class="original">仓库默认 · 末轮 MSE</span><strong id="original"></strong></div>
 <div><span class="reference">论文表 1 · 参考值</span><strong>0.02090 ± 0.00120</strong></div>
 </div>
 <p id="conclusion"></p>
 <section>
 <div class="row"><h2>测试误差随训练轮次的变化</h2><select id="seed" aria-label="选择随机种子"><option value="-1">五组均值</option></select></div>
-<div class="legend"><span class="ten">固定 10 点</span><span class="original">仓库默认</span><span class="reference">论文末轮均值</span></div>
+<div class="legend"><span class="ten">随机 10 点</span><span class="original">仓库默认</span><span class="reference">论文末轮均值</span></div>
 <canvas id="chart" role="img" aria-label="30 轮测试均方误差曲线，纵轴为对数刻度"></canvas>
 <div class="readout"><label for="epoch" id="position"></label><input id="epoch" type="range" min="1" max="30" value="30"><strong class="ten" id="tenValue"></strong><strong class="original" id="defaultValue"></strong></div>
 <p class="caption">均方误差（MSE）越低越好。纵轴按对数刻度显示，横轴为训练轮次。虚线表示论文末轮均值，未提供逐轮参考值。</p>
 </section>
 <section>
-<div class="row"><h2>各组末轮读数</h2><a href="epochs.csv" download>下载 150 轮记录</a></div>
+<div class="row"><h2>各组末轮读数</h2><a href="epochs.csv">下载 150 轮记录</a></div>
 <div class="scroll"><table>
-<thead><tr><th>种子</th><th>固定 10 点</th><th>仓库默认</th><th>默认点数</th><th>用时（秒）</th></tr></thead>
+<thead><tr><th>种子</th><th>随机 10 点</th><th>仓库默认</th><th>默认点数</th><th>用时（秒）</th></tr></thead>
 <tbody id="rows"></tbody><tfoot id="stats"></tfoot>
 </table></div>
 <p class="caption">± 后为五组末轮读数的样本标准误。容器耗时含启动、训练和两次评估。未将试跑计入这五组。</p>
@@ -71,7 +71,7 @@ code{font-size:12px;word-break:break-all}
 <dt>训练设置</dt><dd>每组按作者代码生成 490 条训练曲线、10 条测试曲线，每条 100 个时间点。批量为 5，每轮 98 批。Python、NumPy 和 PyTorch 使用相同的组内种子。</dd>
 <dt>取点规则</dt><dd>仓库默认取 1 至 10 个点并包含首点。另按论文附录 G.1 从 100 个时间点中无放回抽取 10 个点，不强制首点。两种评估都在完整序列上计算 MSE。补测前后恢复随机状态，训练逻辑保留原样。</dd>
 <dt>可比性</dt><dd>本次使用 CPU、Python 3.8.20 和 PyTorch 1.8.1+cpu。论文未公布具体种子，硬件及依赖也有差异。结果只对应 NDP 的 Sine 任务，标准误不是通过阈值。</dd>
-<dt>来源</dt><dd><a href="https://arxiv.org/pdf/2103.12413v2#page=7">论文表 1</a> · <a id="repo">固定版作者仓库</a> · <a href="summary.json">运行汇总</a> · <a href="instrumentation.py" download>评估代码</a> · <a href="SHA256SUMS.txt">文件校验清单</a></dd>
+<dt>来源</dt><dd><a href="https://arxiv.org/pdf/2103.12413v2#page=7">论文表 1</a> · <a id="repo">固定版作者仓库</a> · <a href="summary.json">运行汇总</a> · <a href="instrumentation.py">评估代码</a>。原始记录与文件校验清单见证据包。</dd>
 <dt>镜像</dt><dd><code id="image"></code></dd>
 </dl>
 </section>
@@ -84,7 +84,7 @@ for(const name of ["ten","default"]){
 }
 el("repo").href="https://github.com/crisbodnar/ndp/tree/"+data.commit;
 el("image").textContent=data.image;
-el("conclusion").textContent="固定 10 点时，五组末轮平均误差比论文参考值"+(data.ten.relative>=0?"高":"低")+(Math.abs(data.ten.relative)*100).toFixed(2)+"%。两种取点规则下的均值相差 "+fmt(Math.abs(data.ten.mean-data.default.mean))+"。";
+el("conclusion").textContent="随机取 10 点时，五组末轮平均误差比论文参考值"+(data.ten.relative>=0?"高":"低")+(Math.abs(data.ten.relative)*100).toFixed(2)+"%。两种取点规则下的均值相差 "+fmt(Math.abs(data.ten.mean-data.default.mean))+"。";
 const mean=key=>Array.from({length:data.epochs},(_,i)=>data.records.reduce((a,r)=>a+r[i][key],0)/data.seeds.length);
 const curves={ten:mean("ten"),default:mean("default")};
 for(const [i,seed] of data.seeds.entries()){
@@ -121,7 +121,7 @@ function render(){
   ctx.beginPath();ctx.fillStyle=color;ctx.arc(x(idx),y(series[idx]),4,0,2*Math.PI);ctx.fill();
  }
  el("position").textContent="第 "+(idx+1)+" 轮";
- el("tenValue").textContent="固定 10 点 "+fmt(a[idx]); el("defaultValue").textContent="仓库默认 "+fmt(b[idx]);
+ el("tenValue").textContent="随机 10 点 "+fmt(a[idx]); el("defaultValue").textContent="仓库默认 "+fmt(b[idx]);
  Array.from(el("rows").rows).forEach((r,i)=>r.classList.toggle("selected",i===seed));
 }
 canvas.addEventListener("pointermove",e=>{el("epoch").value=1+Math.round((e.offsetX-52)*29/(canvas.clientWidth-73));render()});

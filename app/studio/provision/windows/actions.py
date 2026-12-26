@@ -65,21 +65,31 @@ def require_space(*, docker: bool, downloaded: bool = False) -> None:
         ) from exc
 
 
-def _powershell(script: str, timeout: int, *, on_start=None, **extra: str) -> subprocess.CompletedProcess:
+def _powershell(
+    script: str, timeout: int, *, on_start=None, **extra: str
+) -> subprocess.CompletedProcess:
     system = system_dir()
     shell = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     env = {**os.environ, "PSModulePath": str(shell.parent / "Modules"), **extra}
     args = [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
     if on_start is not None:
         # Wait for Start-Process to return an actual installer handle after elevation.
-        with tempfile.TemporaryDirectory(dir=extra["P2R_WORK"], prefix="launch-") as work:
+        with tempfile.TemporaryDirectory(
+            dir=extra["P2R_WORK"], prefix="launch-"
+        ) as work:
             marker = Path(work) / "started"
             env["P2R_LAUNCHED"] = str(marker)
             started = False
             deadline = time.monotonic() + timeout
             with subprocess.Popen(
-                args, shell=False, cwd=system, env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW,
+                args,
+                shell=False,
+                cwd=system,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW,
             ) as process:
                 while process.poll() is None:
                     if not started and marker.exists():
@@ -365,7 +375,9 @@ try {
 }
 """,
             1800,
-            on_start=lambda: progress("Docker 安装程序已启动。请查看安装窗口，完成前请勿重复启动。"),
+            on_start=lambda: progress(
+                "Docker 安装程序已启动。请查看安装窗口，完成前请勿重复启动。"
+            ),
             P2R_SIGNED_FILE=str(path),
             P2R_APP=layout["paths"]["program"],
             P2R_DISK=layout["paths"]["disk"],
@@ -415,6 +427,44 @@ def start(item: Inventory, progress: Progress) -> None:
             stderr=subprocess.DEVNULL,
             creationflags=_NO_WINDOW,
         )
+
+
+def local_endpoint(item: Inventory) -> bool:
+    """Only inspect context metadata. Never send an engine request here."""
+    if not item.cli or item.external or item.invalid_cli:
+        return False
+
+    def inspect() -> bool:
+        result = subprocess.run(
+            [
+                str(item.cli),
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+            ],
+            cwd=item.cli.parent,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            creationflags=_NO_WINDOW,
+        )
+        allowed = (
+            {
+                b"npipe:////./pipe/dockerDesktopLinuxEngine",
+                b"npipe:////./pipe/docker_engine",
+            }
+            if item.windows
+            else {b"unix:///var/run/docker.sock"}
+        )
+        return result.returncode == 0 and result.stdout.strip() in allowed
+
+    if item.windows:
+        with _verified(item.cli):
+            return inspect()
+    return inspect()
 
 
 def check(item: Inventory, progress: Progress) -> str:
