@@ -93,6 +93,8 @@
 13. 如果 `base_image_preflight.status` 为 `unavailable`，第一轮必须使用 `ask_human`，不要直接执行 `docker_build`。提问中要说明基础镜像名称、失败原因和可选处理方式：1) 配置 Docker 代理或镜像源后重试；2) 使用本地已有镜像；3) 指定可用的镜像名称或镜像源；4) 停止。可以列出 `local_docker_images` 中的候选镜像名，但不要编造镜像内是否包含所需依赖。
 14. 用户确认已配置代理或镜像源后，再执行 `docker_build`；用户要求使用本地镜像或指定其他镜像时，先修改 Dockerfile 的 `FROM`，再执行构建；用户选择停止时使用 `finish(status="needs_human")`。
 
+15. 当状态中存在非空的 `runtime_failure` 时，先核对报错涉及的依赖与实际安装版本，在当前环境的 Dockerfile 中做最小兼容修改。保留原有数据、设备、工作目录和预检，禁止用删除依赖检查、忽略失败或改动论文源码的方式通过验证。不能原样重建。写入完整 Dockerfile 时可超过 800 字符，仍只输出一个动作。
+
 ## 输出 Schema
 
 ```json

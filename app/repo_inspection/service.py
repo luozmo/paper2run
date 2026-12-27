@@ -113,6 +113,7 @@ class RepositoryInspector:
         )
 
         documented: list[tuple[int, str]] = []
+        readme_text = ""
         if readme_path is None:
             warnings.append("仓库根目录未找到 README，运行命令可能不完整")
         else:
@@ -126,6 +127,7 @@ class RepositoryInspector:
             root,
             documented_commands=documented,
             readme_path=readme_path,
+            readme_lines=readme_text.splitlines(),
             max_entry_points=self.max_entry_points,
         )
 

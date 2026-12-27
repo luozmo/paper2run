@@ -16,16 +16,18 @@ from app.models import (
     EvidenceKind,
     PaperMetadata,
     RepoCandidate,
+    RepoOfficialStatus,
 )
 from app.repo_discovery.github import (
     GitHubApiError,
     GitHubClient,
     GitHubRepository,
 )
-from app.repo_discovery.ranking import RankedRepository, rank_repository
+from app.repo_discovery.ranking import RankedRepository, rank_repository, readme_implementation
 from app.repo_discovery.urls import (
     canonical_github_repo_url,
     extract_github_repo_urls,
+    paper_link_contexts,
     split_github_repo_url,
 )
 
@@ -64,6 +66,7 @@ class GitHubRepoDiscovery:
         max_candidates: int = 10,
         clone_timeout: float = 300.0,
         command_runner: CommandRunner = subprocess.run,
+        suggested_url: str | None = None,
     ) -> None:
         if search_limit < 1 or max_candidates < 1:
             raise ValueError("search_limit and max_candidates must be positive")
@@ -77,6 +80,7 @@ class GitHubRepoDiscovery:
         self.max_candidates = max_candidates
         self.clone_timeout = clone_timeout
         self._command_runner = command_runner
+        self.suggested_url = canonical_github_repo_url(suggested_url or "")
 
     def discover(
         self,
@@ -97,11 +101,14 @@ class GitHubRepoDiscovery:
         ]
         direct_links = extract_github_repo_urls(
             "\n".join(
-                value for value in (paper.url, *evidence_text, paper_text) if value
+                value for value in (paper_text, paper.url, *evidence_text) if value
             )
         )
         direct_snippets = {url.casefold(): snippet for url, snippet in direct_links}
+        contexts = paper_link_contexts(paper_text)
+        suggested = (self.suggested_url or "").casefold()
         repositories: dict[str, GitHubRepository] = {}
+        missing_metadata: set[str] = set()
         api_errors: list[str] = []
 
         for url, _snippet in direct_links:
@@ -112,6 +119,7 @@ class GitHubRepoDiscovery:
                 )
             except GitHubApiError as exc:
                 api_errors.append(str(exc))
+                missing_metadata.add(url.casefold())
                 repository = GitHubRepository(
                     html_url=url,
                     owner=owner,
@@ -133,26 +141,56 @@ class GitHubRepoDiscovery:
                 repository = self._coerce_repository(raw_repository)
                 url = canonical_github_repo_url(repository.html_url)
                 if url is not None:
-                    repositories.setdefault(url.casefold(), repository)
+                    key = url.casefold()
+                    if key not in repositories or key in missing_metadata:
+                        repositories[key] = repository
+                        missing_metadata.discard(key)
 
         if not repositories and api_errors:
             raise RepositoryDiscoveryError("; ".join(dict.fromkeys(api_errors)))
+
+        def score(key: str, claim: str = "") -> RankedRepository:
+            return rank_repository(
+                paper, repositories[key], explicit_in_paper=key in direct_snippets,
+                link_role=contexts[key].role if key in contexts else "",
+                suggested=key == suggested, readme_claim=claim,
+            )
+
+        ranks = {key: score(key) for key in repositories}
+        claims: dict[str, str] = {}
+        read_intro = getattr(self.client, "readme_intro", None)
+        best = max(ranks.values(), key=lambda r: r.ranking_score, default=None)
+        if read_intro and best and best.status == RepoOfficialStatus.UNKNOWN:
+            # At most two optional lookups, and no new model call.
+            for key in sorted(ranks, key=lambda k: -ranks[k].ranking_score)[:2]:
+                if ranks[key].ranking_score <= 0:
+                    continue
+                try:
+                    intro = read_intro(*split_github_repo_url(key))
+                except GitHubApiError:
+                    continue
+                claim = readme_implementation(paper.title, intro)
+                if claim:
+                    claims[key] = claim
+                    ranks[key] = score(key, claim)
 
         candidates: list[tuple[RankedRepository, RepoCandidate]] = []
         for key, repository in repositories.items():
             url = canonical_github_repo_url(repository.html_url)
             if url is None:
                 continue
-            explicit = key in direct_snippets
-            ranked = rank_repository(
-                paper,
-                repository,
-                explicit_in_paper=explicit,
-            )
+            ranked = ranks[key]
             evidence = self._candidate_evidence(
                 repository=repository,
                 explicit_snippet=direct_snippets.get(key),
             )
+            if key in contexts:
+                evidence.append(Evidence(kind=EvidenceKind.PAPER, locator="paper: GitHub link context",
+                                         quote=contexts[key].quote, url=url))
+            if key in claims:
+                evidence.append(Evidence(kind=EvidenceKind.WEB, locator="GitHub README",
+                                         quote=claims[key], url=url + "#readme"))
+            reasons = "；".join(ranked.reasons) or "缺少可核实的实现信息"
             candidate = RepoCandidate(
                 url=url,
                 owner=repository.owner,
@@ -160,7 +198,7 @@ class GitHubRepoDiscovery:
                 official_status=ranked.status,
                 confidence=ranked.confidence,
                 evidence=evidence,
-                notes="; ".join(ranked.reasons) or None,
+                notes=f"排序分 {ranked.ranking_score:.3f}｜{reasons}",
             )
             candidates.append((ranked, candidate))
 

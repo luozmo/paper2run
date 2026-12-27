@@ -23,7 +23,7 @@ from app.config import (
     JOBS_DIR,
     NODE_BIN,
 )
-from app.models import PaperReport, RepoInspectionResult
+from app.models import PaperReport, PdfDocument, RepoInspectionResult
 from app.pdf_loader import load_pdf
 from app.prompt_loader import PromptLoader
 from app.reproduction.models import (
@@ -42,6 +42,7 @@ class PaperAnalysisRun:
     report: PaperReport
     paper_text: str
     workspace: Path
+    pdf_document: PdfDocument | None = None
 
 
 class DshAgentError(RuntimeError):
@@ -90,6 +91,19 @@ class PaperAnalysisAgent:
             session_id=session_id,
         ).report
 
+    def resolve_job_id(self, job_id: str | None = None) -> str:
+        """Resolve and validate a job ID without creating a workspace."""
+        job = job_id or f"paper-{uuid.uuid4().hex[:12]}"
+        self._validate_job_id(job)
+        return job
+
+    def create_workspace(self, job_id: str | None = None) -> tuple[str, Path]:
+        """Create and return a validated job ID and workspace."""
+        job = self.resolve_job_id(job_id)
+        workspace = self.job_root / job / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        return job, workspace
+
     def analyze_pdf_with_context(
         self,
         pdf_path: str | Path,
@@ -98,11 +112,7 @@ class PaperAnalysisAgent:
         session_id: str | None = None,
     ) -> PaperAnalysisRun:
         """Analyze a PDF and return the report plus pipeline context."""
-        job = job_id or f"paper-{uuid.uuid4().hex[:12]}"
-        self._validate_job_id(job)
-
-        workspace = self.job_root / job / "workspace"
-        workspace.mkdir(parents=True, exist_ok=True)
+        job, workspace = self.create_workspace(job_id)
 
         pdf = load_pdf(pdf_path)
         paper_text = "\n\n".join(page.text for page in pdf.pages)
@@ -138,6 +148,7 @@ class PaperAnalysisAgent:
             report=report,
             paper_text=paper_text,
             workspace=workspace,
+            pdf_document=pdf,
         )
 
     def _run_dsh(
@@ -170,6 +181,7 @@ class PaperAnalysisAgent:
             dsh_bin=str(self.dsh_bin),
             profile=self.profile,
             env=env,
+            initialize_timeout_seconds=90,
         ) as harness:
             result = harness.run(prompt, session_id=session_id)
 
@@ -286,6 +298,7 @@ class PaperAnalysisAgent:
         repository_inspection: RepoInspectionResult,
         output_dir: Path,
         session_id: str | None = None,
+        device: str = "cpu",
     ) -> EnvironmentPlan:
         """Ask the DSH agent to write a Dockerfile and environment plan."""
         output_dir = Path(output_dir).resolve()
@@ -316,6 +329,13 @@ class PaperAnalysisAgent:
             expected_build_context=expected_build_context,
             output_schema=EnvironmentPlan.model_json_schema(),
         )
+        if device in {"cuda", "auto"}:
+            prompt += (
+                "\n本次需支持单卡 NVIDIA GPU。选择与仓库兼容的 CUDA 依赖，"
+                "不要安装宿主机驱动或设置设备可见性。构建阶段无 GPU。"
+                + ("保留 CPU 回退能力，预检不要强制 CUDA。" if device == "auto"
+                   else "在运行时预检中验证框架可使用 CUDA。")
+            )
         (output_dir / "prompt.md").write_text(
             prompt,
             encoding="utf-8",

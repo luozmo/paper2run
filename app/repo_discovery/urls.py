@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
 
 _GITHUB_URL_RE = re.compile(
@@ -81,6 +82,61 @@ def extract_github_repo_urls(text: str) -> list[tuple[str, str]]:
         snippet = " ".join(text[start:end].split())
         results.append((url, snippet))
     return results
+
+
+@dataclass(frozen=True)
+class PaperLink:
+    role: str
+    quote: str
+
+
+_SUPPORT = re.compile(
+    r"\b(?:dataset[s]?|data|benchmark[s]?|baseline[s]?|toolkit|library|dependency|"
+    r"dependencies|framework|pretrained weights|third.party)\b|数据集|基线|依赖库", re.I,
+)
+_CODE = re.compile(
+    r"\b(?:source code|code|implementations?)\b.{0,85}"
+    r"(?:available|released|found|provided|published|github|accessible|at\b|here\b)"
+    r"|(?:release|provide|publish|share) (?:our |the )?(?:source )?code"
+    r"|(?:\bcode|\bimplementation|源码|代码)(?:地址|仓库|可见)?\s*[:：]?$", re.I,
+)
+
+
+def paper_link_contexts(text: str) -> dict[str, PaperLink]:
+    """Associate a URL with its own clause or a numbered code footnote."""
+    links: dict[str, PaperLink] = {}
+    previous = 0
+    for match in _GITHUB_URL_RE.finditer(text):
+        prefix = text[max(previous, match.start()-160):match.start()]
+        previous = match.end()
+        url = canonical_github_repo_url(match[0])
+        if not url:
+            continue
+        clause = re.split(r"[.!?;。；]|(?:\n\s*){2}", prefix)[-1].strip()
+        marker = re.search(r"(?:^|\s)(\d{1,2})\s*$", clause)
+        if marker:
+            # PDF extraction often separates "available on GitHub1" and "1https://...".
+            preceding = text[max(0, match.start()-6000):match.start()]
+            refs = list(re.finditer(
+                rf"([^.!?;。；]{{0,100}}\bgithub\s*\[?{marker[1]}\]?(?!\d))", preceding, re.I,
+            ))
+            if refs:
+                clause = refs[-1][1]
+        clause = re.sub(r"^\d{1,2}(?=[A-Za-z])", "", " ".join(clause.split()))
+        code = _CODE.search(clause)
+        support = _SUPPORT.search(clause)
+        if support and (not code or re.search(
+            r"\bbaseline|third.party|基线|\b(?:uses?|requires?|depends on)\b", clause, re.I,
+        )):
+            role = "support"
+        elif code and not re.search(r"\b(?:not|unavailable|without)\b", clause, re.I):
+            role = "code"
+        else:
+            continue
+        key = url.casefold()
+        if key not in links or role == "code":
+            links[key] = PaperLink(role, clause)
+    return links
 
 
 def split_github_repo_url(value: str) -> tuple[str, str]:

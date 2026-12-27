@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -79,16 +80,33 @@ class EnvironmentRepairAgent:
         repository_inspection: RepoInspectionResult | None = None,
         experiment_comparison: ExperimentComparison | None = None,
         base_image_preflight: BaseImagePreflightResult | None = None,
+        runtime_failure: str | None = None,
     ) -> EnvironmentRepairResult:
         root = Path(environment_dir).resolve()
         root.mkdir(parents=True, exist_ok=True)
         events_path = root / "agent_events.jsonl"
-        events_path.write_text("", encoding="utf-8")
+        attempt_dir = root
+        original_recipe = None
+        if runtime_failure:
+            # Keep earlier successful builds available for auditing a runtime fix.
+            attempt_dir = root / ("runtime-" + uuid.uuid4().hex)
+            attempt_dir.mkdir()
+            session_id = session_id or attempt_dir.name
+            original_recipe = (root / "Dockerfile").read_bytes()
+            (attempt_dir / "Dockerfile.before").write_bytes(original_recipe)
+            for filename in ("build_result.json", "build.log"):
+                previous = root / filename
+                if previous.is_file() and not previous.is_symlink():
+                    with previous.open("rb") as src:
+                        src.seek(max(0, previous.stat().st_size - 65536))
+                        (attempt_dir / (filename + ".before")).write_bytes(src.read())
+        if not runtime_failure:
+            events_path.write_text("", encoding="utf-8")
 
         last_build: EnvironmentBuildResult | None = None
         build_attempts = 0
         seen_reads: set[str] = set()
-        last_observation = (
+        last_observation = runtime_failure or (
             "No build has been attempted in this loop yet. "
             "Inspect current files and choose the next action."
         )
@@ -103,6 +121,7 @@ class EnvironmentRepairAgent:
                 "reproduction_agent",
                 state=self._state(
                     root=root,
+                    runtime_failure=runtime_failure,
                     environment_plan=environment_plan,
                     last_build=last_build,
                     last_observation=last_observation,
@@ -120,7 +139,7 @@ class EnvironmentRepairAgent:
                 ),
                 output_schema=ReproductionAction.model_json_schema(),
             )
-            (root / f"agent_prompt_{step:02d}.md").write_text(
+            (attempt_dir / f"agent_prompt_{step:02d}.md").write_text(
                 prompt,
                 encoding="utf-8",
             )
@@ -334,6 +353,13 @@ class EnvironmentRepairAgent:
                 )
 
             if action.action == "docker_build":
+                if runtime_failure:
+                    recipe = (root / "Dockerfile").read_bytes()
+                    if recipe == original_recipe:
+                        last_observation = "运行时依赖修复尚未修改 Dockerfile，拒绝原样重建。"
+                        self._append_event(events_path, step, action, last_observation, last_build)
+                        continue
+                    (attempt_dir / f"Dockerfile.{step:02d}").write_bytes(recipe)
                 if build_attempts >= self.max_build_attempts:
                     last_observation = "Build attempt limit reached"
                     self._emit(
@@ -441,6 +467,8 @@ class EnvironmentRepairAgent:
                         repository_path=repository_path,
                     )
                 else:
+                    if runtime_failure and action.path != "Dockerfile":
+                        raise ValueError("运行时依赖修复只允许修改环境目录中的 Dockerfile")
                     observation = self._write_file(
                         root,
                         action.path,
@@ -489,6 +517,7 @@ class EnvironmentRepairAgent:
         base_image_preflight: BaseImagePreflightResult | None,
         human_dialogue: list[dict[str, str]],
         remaining_human_questions: int,
+        runtime_failure: str | None = None,
     ) -> dict[str, Any]:
         dockerfile = root / "Dockerfile"
         compact_plan = environment_plan.model_dump(mode="json")
@@ -517,6 +546,7 @@ class EnvironmentRepairAgent:
                 ],
             }
         return {
+            "runtime_failure": runtime_failure,
             "environment_plan": compact_plan,
             "dockerfile": (
                 dockerfile.read_text(encoding="utf-8")
