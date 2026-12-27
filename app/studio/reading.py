@@ -249,7 +249,7 @@ class WorkbenchRenderer:
         self.local = local
 
     def render(
-        self, report, output_dir, *, plan=None, notes=None, result=None, data=None
+        self, report, output_dir, *, plan=None, notes=None, result=None, data=None, queue=None
     ):
         from docx import Document
         from .reader import plain
@@ -311,22 +311,68 @@ class WorkbenchRenderer:
             section(
                 "数据来源",
                 [
-                    "UCI Machine Learning Repository " + plain(data.get("name")),
+                    plain(data.get("publisher") or "UCI Machine Learning Repository")
+                    + " "
+                    + plain(data.get("name")),
                     plain(data.get("license")),
                     plain(data.get("version")),
                     plain(", ".join(data.get("authors", []))),
-                    "DOI " + str(data.get("doi", "")),
+                    "DOI " + str(data["doi"]) if data.get("doi") else "",
                 ],
             )
         if result:
+            trial = (data or {}).get("observation", {}).get("trial", {})
+            if trial.get("measurements"):
+                section(
+                    "试跑记录",
+                    [
+                        plain(o["name"]) + " " + str(o["value"]) + " " + plain(o.get("unit"))
+                        for o in trial["measurements"]
+                    ],
+                )
             section(
                 "本次测量",
                 [
                     plain(o.name) + " " + str(o.value) + " " + plain(o.unit)
                     for o in result.observations
                 ]
-                or ["没有取得可比较的测量值。"],
+                or ["没有取得可靠的测量值。"],
             )
+            if result.verdict:
+                section(
+                    "结果对比",
+                    [result.verdict.summary]
+                    + [
+                        f"{plain(c.target.name)} 论文目标 {c.target.paper_value}，本次测量 {c.observation.value}"
+                        for c in result.verdict.comparisons
+                        if c.observation
+                    ],
+                )
+            elif (data or {}).get("usage") == "unproven":
+                section("结果对比", ["数据使用条件仍待核实，暂不比较。"])
+        if queue:
+            from .queueing import items
+            candidates = items(plan.model_dump(mode="json"))
+            for key, item in candidates.items():
+                row = queue["rows"].get(key, {})
+                values = row.get("runs", [])
+                stats = row.get("summary", {})
+                metric = item["metric"]
+                unit = metric.get("unit") or ""
+                body = [f"论文报告 · {plain(metric['name'])} {metric['paper_value']}{unit}"]
+                if stats.get("value") is not None:
+                    rule = row["policy"]
+                    label = {"mean":"平均值", "median":"中位数", "min":"最小值", "max":"最大值"}.get(rule["aggregate"],"实测值")
+                    count = rule["count"] if rule["internal"] else len(values)
+                    body.append(f"{count} 次运行的{label} {stats['value']:.6g}{values[0].get('unit') or ''}")
+                    if any(v.get("seed") is not None for v in values) and not rule.get("seeds"):
+                        body.append("本次使用 Paper2Run 选取的随机种子。")
+                if stats.get("spread") is not None:
+                    body.append(f"标准差 {stats['spread']:.6g}")
+                if values:
+                    body.append("实测记录 · " + "，".join(f"{v['value']:.6g}{v.get('unit') or ''}" for v in values))
+                body.append(row.get("verdict") or row.get("reason") or ("尚未完成" if row else "未运行"))
+                section(plain(item["experiment_name"]), body)
         md = output_dir / "report.md"
         word = output_dir / "report.docx"
         md.write_text("\n".join(lines), encoding="utf-8")
@@ -349,6 +395,7 @@ def publish(job, report, plan=None, notes=None, result=None):
             notes=notes,
             result=result,
             data=(job.state.get("execution") or {}).get("data_check"),
+            queue=job.state.get("queue"),
         )
         for file in paths:
             file.replace(folder / file.name)

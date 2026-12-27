@@ -153,6 +153,8 @@ class Reads:
     consumed: set[str] = field(default_factory=set)
     scripts: dict[str, str] = field(default_factory=dict)
     unknown: bool = False
+    unresolved: set[str] = field(default_factory=set)
+    configs: dict[str, str] = field(default_factory=dict)
     synthetic: bool = False
     explicit_splits: set[str] = field(default_factory=set)
     blocked: bool = False
@@ -247,6 +249,8 @@ class _Scanner:
                         left = left.replace("%s", str(p), 1)
                     return left[:1200]
         if isinstance(node, ast.JoinedStr):
+            if any(isinstance(p, ast.FormattedValue) and p.format_spec for p in node.values):
+                return None
             parts = [
                 val(part.value if isinstance(part, ast.FormattedValue) else part)
                 for part in node.values
@@ -469,6 +473,8 @@ class _Scanner:
                 and (p := self._path(first))
             ):
                 self.out.expected_columns[p] = list(columns)
+        if method in READERS and self.out.unknown:
+            self.out.unresolved.add(f"{scope['__file__']}:{node.lineno}")
         if GENERATOR.fullmatch(method) and method not in self.functions:
             self.out.synthetic = True
         if method in self.functions and (depth >= 7 or len(self.calls) >= 100):
@@ -619,7 +625,7 @@ class _Scanner:
             return False
 
 
-def inspect_inputs(repo, command, subdir=".", workdir="/work", before=()):
+def inspect_inputs(repo, command, subdir=".", workdir="/work", before=(), *, scanner_type=_Scanner):
     out = Reads()
     cwd = posixpath.normpath((subdir or ".").replace("\\", "/"))
     if cwd.startswith(("/", "..")) or ":" in cwd:
@@ -628,7 +634,7 @@ def inspect_inputs(repo, command, subdir=".", workdir="/work", before=()):
     for argv in [*before, command]:
         if not argv:
             continue
-        scanner = _Scanner(repo, cwd, _command(argv), workdir, out)
+        scanner = scanner_type(repo, cwd, _command(argv), workdir, out)
         tail = argv[1:]
         while tail and tail[0] in ("-B", "-u"):
             tail = tail[1:]

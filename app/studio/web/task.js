@@ -1,6 +1,7 @@
 import { experimentChoices } from "./experiments.js";
 import { repositories, localReport } from "./reading.js";
 import { seriesEntry } from "./series.js";
+import { experimentQueue } from "./queue.js";
 import { recoveryPage, progressText } from "./recovery.js";
 import {
   esc,
@@ -24,6 +25,10 @@ const labels = {
   repair: "授权模型修复",
   build: "确认构建",
   run: "开始实验",
+  search_public: "查询公开来源",
+  local_only: "仅用本地材料",
+  investigate: "允许本次调查",
+  free: "仅做免费检查",
   recheck: "重新核对数据",
   diagnose: "使用模型诊断（可能收费）",
   finish: "保存进度",
@@ -125,6 +130,7 @@ function sidebar(j) {
 }
 function review(j) {
   const p = j.prompt;
+  if (p.kind === "consent") return `<h2>使用 AI 服务</h2><p class="question">${esc(p.text)}</p><div class="actions">${btn(p.actions[0],"使用 AI 继续")}${btn("finish","保存进度","secondary")}</div>`;
   if (p.actions.includes("manual")) return repositories(j, btn);
   if (p.actions.includes("approve")) return experimentChoices(j, btn);
   if (p.actions.includes("entry"))
@@ -139,7 +145,7 @@ function review(j) {
       )
       .join("")}</div>
     <div class="actions">${btn("entry", "选择此入口")}${btn("skip_entry", "跳过实验命令", "secondary")}</div>`;
-  const ex = p.actions.includes("recheck") ? j.execution : null;
+  const ex = p.kind === "data" || p.actions.includes("recheck") ? j.execution : null;
   const building = p.actions.includes("build");
   const heading = building
     ? "核对构建方案"
@@ -172,9 +178,9 @@ function review(j) {
  <button class="secondary" data-click="dataset">${icon("folder-open")}${ex.data_check.can_upload?"提供 "+esc(ex.data_check.filename):"提供已获准的文件或 ZIP 包"}</button>
  <small>${j.provided_data?"已保存，重新核对后可继续":"每份最多 64 MB"}</small></div>`:""}
  ${p.actions.includes("answer") ? `<textarea id="reply" aria-label="回答" maxlength="3000" rows="4" placeholder="输入回答"></textarea>` : ""}
- <div class="actions">${p.actions.map((a) => btn(a, a==="finish" && p.actions.includes("diagnose") ? "保留结果，跳过诊断" : a === "run" && !ex?.runner ? "仅准备数据" : a === "run" && !ex?.has_experiment ? "仅检查启动及数据" : labels[a], a === "finish" || (a==="recheck" && ex?.data_check?.ready) ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
+ <div class="actions">${p.actions.map((a) => btn(a, a==="finish" && p.actions.includes("diagnose") ? "保留结果，跳过诊断" : a === "run" && ex?.data_check?.admission === "observe_on_run" ? "开始实验并核对" : a === "run" && !ex?.runner ? "仅准备数据" : a === "run" && !ex?.has_experiment ? "仅检查启动及数据" : labels[a], a === "finish" || (a==="recheck" && ex?.data_check?.ready) ? "secondary" : "primary", a === "finish" ? "save" : "arrow-right")).join("")}</div>`;
 }
-function metrics(r, imported) {
+function metrics(r, imported, reference) {
   const comparisons = r.verdict?.comparisons ?? [];
   const records = comparisons.length
     ? comparisons
@@ -184,11 +190,18 @@ function metrics(r, imported) {
       const o = row.observation,
         t = row.target;
       const questionable = o?.training_value;
+      if (!t && reference && o && !questionable) {
+        const display = (v) => esc([num(v.value ?? v.paper_value), v.unit].filter(Boolean).join(v.unit === "%" ? "" : " "));
+        return `<div class="values"><div class="numbers">
+ <div><small>本地实测</small><strong>${display(o)}</strong>${esc(o.name)}</div>
+ <div><small>论文报告</small><strong>${display(reference)}</strong>${esc(reference.name)}</div>
+ </div></div>`;
+      }
       return `<div class="values">
  <div class="spread"><h3>${esc(t?.name || o?.name)}</h3><b>${questionable ? "待核实" : compareStatus[row.status] || "未判定"}</b></div>
  <div class="numbers">${[
    ["论文目标", t?.paper_value_text ?? "未提供"],
-   [imported ? "导入实测值" : "本地实测", o ? num(o.value) : "未提取"],
+   [imported ? "导入实测值" : "本地实测", o ? num(o.value) + (o.unit === "%" ? "%" : "") : "未提取"],
    ["相对误差", percent(row.relative_error)],
  ]
    .map(
@@ -319,11 +332,14 @@ function results(j) {
 
  </div>
  ${j.ndp_check ? note(j.ndp_check.issue || "第 " + j.ndp_check.epochs + " 轮测试 MSE 为 " + num(j.ndp_check.mse) + "。" + j.ndp_check.note, "warn") : ""}
- ${metrics(r, j.source === "import")}
+ ${j.execution?.data_check?.usage === "unproven" ? note(r.observations.length ? "尚未确认实验所用的数据和论文一致，暂不判断是否复现成功。" : "实验已经运行，暂未识别出可比较的指标。") : ""}
+ ${metrics(r, j.source === "import", j.execution?.data_check?.usage === "unproven" ? j.plan?.metric : null)}
+ ${j.measurements?.length ? facts(j.measurements.map(o=>["试跑 · "+o.name,num(o.value)+(o.unit === "%" ? "%" : "")])) : ""}
  ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span></div>`).join(""), !v || !!failure)}
  `;
 }
 function report(j) {
+  if (j.execution_failure === "unproven") return `<h2>实验已结束</h2><p>尚无法确认实际使用的数据。结果暂不参与复现对比。</p>`;
   if (j.execution_failure) return `<h2>实验未完成</h2><p>已保留计划、环境和运行记录。请核对数据后再试。</p>${note(j.diagnosis)}`;
   if (j.files.includes("markdown")) return localReport(j);
 
@@ -354,8 +370,9 @@ function report(j) {
  `;
 }
 function pipeline(j) {
-  const steps = ["论文分析", "复现计划", "环境准备", "实验运行", "结果对比"];
-  const i = j.result
+  const queued = j.queue && j.queue.phase !== "idle";
+  const steps = ["论文分析", "复现计划", "环境准备", !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "结果对比"];
+  const i = queued ? (j.queue.phase === "finished" ? 4 : /环境/.test(j.stage) ? 2 : 3) : j.result
     ? 4
     : j.checkpoint==="execution" || /执行|数据准备|冒烟/.test(j.stage)
       ? 3
@@ -367,8 +384,14 @@ function pipeline(j) {
   return `<ol class="pipeline">${steps.map((s, n) => `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}><b>${n + 1}</b>${s}</li>`).join("")}</ol>`;
 }
 function nextStep(j, setup) {
+  if (j.queue && j.queue.phase !== "idle") return "";
   if (active(j) || !j.checkpoint || j.result || j.recovery) return "";
   const key = j.checkpoint;
+  if (j.paused_reason && !j.can_continue) return "";
+  if (key === "execution" && !j.trial && j.status !== "error") {
+    const ex = j.execution;
+    return `<section class="setup-inline"><p>将在隔离环境核对数据并运行所选实验。使用${ex?.device === "cpu" ? " CPU" : "本机计算资源"}${ex?.timeout_seconds ? "，单次最长 " + ex.timeout_seconds + " 秒" : ""}。</p><button class="primary" data-click="continue-experiment">继续复现</button></section>`;
+  }
   const label = {
     example: "重新获取论文",
     paper: "重新选择仓库",
@@ -400,18 +423,24 @@ function nextStep(j, setup) {
 }
 export function jobPage(j, setup) {
   let body;
-  if (j.recovery) body = recoveryPage(j, setup);
+  if (j.paused_reason && !active(j)) body = `<h2>${j.paused_reason.includes("用完") ? "调查次数已用完" : "复现已暂停"}</h2><p role="status">${esc(j.paused_reason)}</p><a class="link" href="#/">返回工作台</a>`;
+  else if (j.recovery) body = recoveryPage(j, setup);
   else if (j.status === "waiting") body = review(j);
   else if (active(j))
     body = `<h2 class="row">${icon("loader-circle")} ${j.status === "stopping" ? "正在等待当前步骤结束" : esc(j.stage)}</h2><p class="sub" role="status">${esc(j.events.at(-1)?.text)}</p>${j.build_progress && j.checkpoint === "build" ? `<p class="muted">${progressText(j.build_progress)}</p>` : ""}`;
   else if (j.status !== "finished")
-    body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
+    body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.remote_pending ? "本地已停止。服务商可能仍在处理已发送的请求，并可能计费。" : j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
   else body = j.result ? results(j) : report(j);
+  if (j.queue && !j.prompt && (j.result || j.queue.phase !== "idle")) {
+    const old = j.result ? (j.queue.phase === "idle" ? results(j) : detail("此前单次实验结果", results(j), false)) : "";
+    body = experimentQueue(j, setup?.model?.connection) + old;
+  }
   return `<a href="#/" class="crumb">${icon("arrow-left")}工作台</a>
  <div class="spread heading"><div class="row">${status(j)}<span>${j.sample ? "示例论文" : sourceName[j.source]}</span><span>${esc(j.stage)}</span>${j.revision ? `<span>第 ${j.revision} 版</span>` : ""}</div>
  ${["waiting", "running"].includes(j.status) ? `<button data-click="stop" class="danger">${icon("circle-stop")}停止任务</button>` : ""}</div>
  <h1 class="job-title">${esc(j.title)}</h1>
+ ${j.service_label && active(j) ? note("使用 "+j.service_label+"，服务商可能收费。已发出的请求在停止后仍可能计费。") : ""}
  ${pipeline(j)}<div class="job"><section class="work">${j.status === "finished" ? nextStep(j, setup) : ""}${body}${j.status !== "finished" ? nextStep(j, setup) : ""}
- ${!active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
+ ${!j.queue && !active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
  </section>${sidebar(j)}</div>`;
 }

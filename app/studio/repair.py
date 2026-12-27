@@ -241,6 +241,8 @@ class StudioRepair:
     def _authorize_repair(self):
         if self.authorized:
             return True
+        if self.job.state.get("consent") and self.job.current.started:
+            return bool(self.agent)
         if not self.agent:
             return False
         attempt = self.state.get("last_build_result") or {}
@@ -299,6 +301,7 @@ class StudioRepair:
                     "invalid_action", "模型没有返回可执行的修复方案，未继续请求。"
                 )
             except Exception:  # noqa: BLE001 - the shared loop would retry raised provider failures
+                self.job.check()
                 return self._stop(
                     "provider", "模型请求未完成，请检查服务连接和额度。已停止后续请求。"
                 )

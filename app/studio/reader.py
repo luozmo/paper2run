@@ -7,6 +7,9 @@ from app.dsh_agent import extract_json_object
 
 INSTRUCTIONS = """
 工作台增加一项输出约定。把原本严格符合上述结构的计划放在 plan 内，另附 reader_notes。
+逐表检查正文、附录和脚注，纳入作者实际执行的实验和不同划分，不把引用的他人结果当成本论文实验。每项 reader_notes 还需提供 repetitions 对象。
+字段 count 为该实验报告的独立运行次数，未知填 null。aggregate 取 mean、median、max、min、single。spread 仅明确时填 sample 或 population，其他填 null。internal 仅在作者命令本身执行完整重复并输出汇总时为 true。
+核对仓库脚本的真实参数，seed_flag 填可用的随机种子长选项或 null，seeds 只填论文明确指定的整数序列。不要把训练轮次或交叉验证折数当重复次数。不同表格分别取证。
 只返回一个 JSON 对象，格式为 {"plan": {...}, "reader_notes": {"候选编号": {"task":"一句话描述具体任务","difference":"与相邻实验的区别及选择理由","meaning":"论文指标的含义和本次应看什么"}}}。
 按 candidate_id 一一对应。没有候选时用 default。读者是没有读过论文、不了解这个领域的大学生。
 task 说清对象、已知线索和要判断什么。difference 说明研究者想验证什么、哪个条件改变了、什么时候值得选这一项。
@@ -74,6 +77,12 @@ def descriptions(plan, notes):
         if not isinstance(raw, dict):
             raw = {}
         line = {}
+        if isinstance(raw.get("repetitions"), dict):
+            from .queueing import protocol
+            rule = protocol(item.model_dump(mode="json"), raw["repetitions"])
+            if not rule["known"]:
+                rule["count"] = None
+            line["repetitions"] = rule
         for field in ("task", "difference", "meaning"):
             text = plain(raw.get(field))
             if (
@@ -149,8 +158,11 @@ def display(state):
 
     view = pick(
         state,
-        "id created updated status version source checkpoint pages has_cover revision trial sample analysis restored blocker repository commit reference recovery series display_order cached execution_failure",
+        "id run_id model_calls remote_pending created updated status version source checkpoint pages has_cover revision trial sample analysis restored blocker repository commit reference recovery series display_order cached execution_failure",
     )
+    view["paused_reason"] = plain(state.get("paused_reason"))
+    view["can_continue"] = bool(state.get("can_continue"))
+    view["service_label"] = str(state.get("service_label") or "")[:140]
     view["prompt"] = None
     view["title"] = plain(state.get("title"), 320) or "论文任务"
     view["stage"] = plain(state.get("stage")) or "任务进度"
@@ -172,8 +184,11 @@ def display(state):
     if state.get("prompt"):
         p = state["prompt"]
         view["prompt"] = {
-            **pick(p, "id actions options"),
-            "text": plain(p.get("text"), 420) or "请核对当前操作，确认后继续。",
+            **pick(p, "id kind actions options"),
+            "text": (
+                p["text"] if p.get("kind") == "consent" else plain(p.get("text"), 420)
+            )
+            or "请核对当前操作，确认后继续。",
         }
     if state.get("candidates"):
         view["candidates"] = [pick(c, "url") for c in state["candidates"]]
@@ -217,13 +232,13 @@ def display(state):
         check = ex.get("data_check") or {}
         view["execution"]["data_check"] = pick(
             check,
-            "state ready count missing_count can_upload files filename license version rows",
+            "state admission usage ready count missing_count can_upload files filename license version rows publisher",
         )
         view["execution"]["data_check"].update(
             label=plain(check.get("label")), name=plain(check.get("name"))
         )
         if re.fullmatch(
-            r"https://(?:archive\.ics\.uci\.edu|physionet\.org|kaggle\.com|zenodo\.org|openml\.org|huggingface\.co|doi\.org)/[\w./+%-]+",
+            r"https://(?:github\.com|archive\.ics\.uci\.edu|physionet\.org|kaggle\.com|zenodo\.org|openml\.org|huggingface\.co|doi\.org)/[\w./+%-]+",
             check.get("source") or "",
         ):
             view["execution"]["data_check"]["source"] = check["source"]
@@ -253,6 +268,8 @@ def display(state):
                 for c in verdict.get("comparisons", [])
             ]
         view["result"] = output
+        trial = (state.get("investigation") or {}).get("observed", {}).get("trial", {})
+        view["measurements"] = [observation(o) for o in trial.get("measurements", [])]
     if state.get("ndp_check"):
         view["ndp_check"] = pick(state["ndp_check"], "mse epochs")
     return view

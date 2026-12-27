@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 
 from .input_scan import local_file
+from .jobs import check_active
 
 ORIGIN = "https://archive.ics.uci.edu"
 LIMIT = 64 * 1024**2
@@ -24,6 +25,9 @@ class Unavailable(ValueError):
 
 
 def fetch(route, limit):
+    from .public_search import download
+    if check_active():
+        return download(ORIGIN + route, limit)
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
         for attempt in range(2):
             try:
@@ -141,14 +145,21 @@ def obtain(review, workspace, expected):
             root.rename(root.with_name(root.name + "-invalid-" + uuid.uuid4().hex))
             return obtain(review, workspace, expected)
         return content, info
-    doc = lookup(review.name)
+    try:
+        doc = lookup(review.name)
+    except (Unavailable, httpx.HTTPError, OSError, ValueError, KeyError) as exc:
+        if isinstance(exc, Unavailable) and "未找到同名" not in str(exc):
+            raise
+        from .public_search import discover
+        return discover(review, workspace, expected, uci_missing=isinstance(exc, Unavailable))
     review.url = doc["repository_url"]
     edition = doc.get("last_updated")
     doi = doc.get("dataset_doi")
     if not edition or not doi:
         raise Unavailable("缺少版本信息，无法确认数据来源。")
     if review.reads.versions and review.reads.versions != {edition}:
-        raise Unavailable("论文指定版本与公开目录的版本无法对应。")
+        from .public_search import discover
+        return discover(review, workspace, expected, uci_missing=False)
     evidence = " ".join(review.reads.documented)
     cited = re.findall(r"10\.24432/[a-zA-Z0-9]+", evidence)
     if cited and any(value.casefold() != doi.casefold() for value in cited):

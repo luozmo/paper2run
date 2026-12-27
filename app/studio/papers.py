@@ -138,7 +138,7 @@ def offline_candidates(paper, text):
 
 
 def render(job, report):
-    reading.publish(job,report)
+    reading.publish(job, report)
     save_json(job.workspace / "result.json", report.model_dump(mode="json"))
 
 
@@ -181,6 +181,33 @@ def example(job, case, root):
     analyze(job, path.read_bytes(), evaluation=root)
 
 
+def authorize(job, agent):
+    from .provision import model
+
+    runner = getattr(agent, "_runner", None)
+    revision = getattr(runner, "revision", None)
+    if not revision:
+        return (
+            job.ask("论文", "向已配置的模型服务发送论文内容，可能收费。", ["send"])[
+                "action"
+            ]
+            == "send"
+        )
+    if job.state.get("consent") == revision:
+        return True
+    connection = model.probe().get("connection", {})
+    label = connection.get("label") or getattr(runner, "label", "已配置的模型服务")
+    message = f"将使用 {label} 分析论文、核对数据和处理运行问题。可能发送论文内容、代码、配置、目录片段与错误摘要，并向公开目录查询数据集名称。服务商可能按用量收费。可随时停止，已发请求仍可能计费。"
+    action = "plan" if job.state.get("checkpoint") == "analysis" else "send"
+    if (
+        job.ask("使用 AI 服务", message, [action, "finish"], kind="consent")["action"]
+        != action
+    ):
+        return False
+    job.update(consent=revision, service_label=label)
+    return True
+
+
 def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=None):
     path = job.directory / "paper.pdf"
     path.write_bytes(content)
@@ -203,16 +230,13 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     if restore:
         paper = paper.model_copy(update={"title": restore["title"]})
     if dsh and not restore:
-        job.ask(
-            "论文",
-            "将论文内容发送给已配置的模型服务，可能产生费用。是否继续？",
-            ["send"],
-        )
         from .provision import model
 
         agent = run_paper.PaperAnalysisAgent(
             job_root=job.directory.parent, **model.agent_kwargs()
         )
+        if not authorize(job, agent):
+            return
         job.log("论文", "正在通过模型服务提取论文信息")
         analyzed = agent.analyze_pdf_with_context(path, job_id=job.directory.name)
         report = analyzed.report.model_copy(update={"selected_repo_url": None})
@@ -362,7 +386,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
         paper=report, paper_text=text, output_dir=job.workspace / "report"
     )
     report = context.report
-    reading.publish(job,report)
+    reading.publish(job, report)
     from . import repository
 
     _, checkout = repository.verify(
@@ -457,7 +481,10 @@ def resume(job, root, setup):
         (job.workspace / "result.json").read_bytes()
     )
     file = job.workspace / "reviewed.json"
-    if phase == "analysis":
+    if agent and phase != "execution" and getattr(agent._runner, "revision", None):
+        if not authorize(job, agent):
+            return
+    if phase == "analysis" and not job.state.get("consent"):
         connection = settings["model"].get("connection")
         label = (
             "将论文正文和仓库分析发送给"
@@ -573,7 +600,12 @@ def review_file(job: Job, data: bytes):
         folder.mkdir(exist_ok=True)
         doc = plan.model_dump(mode="json")
         save_json(folder / "reproduction_plan.json", doc)
-        reading.publish(job,PaperReport(paper=PaperMetadata(title=plan.paper_title)),plan,job.state["experiment_notes"])
+        reading.publish(
+            job,
+            PaperReport(paper=PaperMetadata(title=plan.paper_title)),
+            plan,
+            job.state["experiment_notes"],
+        )
         job.log("复现计划", "已保存选定的计划，未启动实验", plan=doc)
     else:
         report = PaperReport.model_validate(raw)

@@ -38,7 +38,7 @@ function item(j, c, checked, count) {
   const x = describe(j, c);
   const subject = [c.dataset].filter(Boolean).join(" · ");
   return `<div class="experiment-row">
- <label class="experiment-pick"><input type="radio" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
+ <label class="experiment-pick"><input type="${j.queue ? "checkbox" : "radio"}" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
   <span><strong>${esc(c.experiment_name)}</strong>
     <span class="study-purpose">${esc(x.question)}${subject ? ` · ${esc(subject)}` : ""}</span>
     <span class="study-metric">论文目标　${esc(x.goal)}${x.metric ? " · " + esc(x.metric) : ""}</span>
@@ -78,13 +78,13 @@ export function experimentChoices(j, btn) {
   }
   const editable = j.prompt.actions.includes("revise");
   const commit =
-    j.source === "import" ? "保存所选计划" : j.trial ? "确认实验" : "确认实验";
+    j.source === "import" ? "保存所选计划" : j.trial ? "确认实验" : "开始复现";
   const effect =
     j.source === "import"
       ? "只保存选择，不执行"
       : j.trial
         ? "下一步核对本机环境"
-        : "下一步检查本机条件，生成环境方案前另行确认";
+        : "自动准备实验环境、核对数据并运行。使用本机计算资源，可随时停止。";
   return `<div class="spread exp-top"><h2>${j.trial ? "确认单轮试跑" : "选择实验"}</h2>
  ${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
  ${j.trial ? `<p class="sub">预设计划 · 只验证一轮训练与测试，不调用模型。</p>` : ""}
@@ -108,7 +108,8 @@ export function experimentChoices(j, btn) {
  <div class="experiment-decision">
  <div id="comparison-bar" hidden><span></span><button class="link" type="button" id="compare-now">并排对比 ${icon("arrow-right")}</button><button type="button" id="clear-comparison" class="link">清空</button></div>
  <div class="spread"><div><div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div><small>${esc(effect)}</small></div>
- ${btn("approve", commit, "primary", "check")}</div></div>`;
+ ${btn("approve", commit, "primary", "check")}</div>
+ ${j.queue && list.length > 1 ? `<button class="secondary" data-click="queue-all">${icon("play")}依次运行全部实验（${list.length}）</button><small>使用本机计算资源，模型服务可能收费。</small>` : ""}</div>`;
 }
 
 export function chosen(j, id) {
@@ -142,6 +143,14 @@ export function bindExperiments(j) {
       group.hidden = !group.querySelector(".experiment-row:not([hidden])");
     }
     document.querySelector("#no-experiment").hidden = hits > 0;
+    if (j.queue) {
+      const n = list.querySelectorAll("[name=candidate]:checked").length;
+      const start = document.querySelector("[data-action=approve]");
+      start.disabled = n === 0;
+      start.textContent = n > 1 ? "运行选中实验（" + n + "）" : "开始复现";
+      document.querySelector("#chosen").textContent = "已选 " + n + " 项实验";
+      return;
+    }
     const hidden = !!list.querySelector(
       ".experiment-row[hidden] input[name=candidate]:checked",
     );
@@ -168,12 +177,12 @@ export function bindExperiments(j) {
   function position(last) {
     const current = list
       .querySelector("input[name=candidate]:checked")
-      .closest(".experiment-row");
+      ?.closest(".experiment-row");
     if (desktop.matches) {
       side.prepend(decision);
       decision.prepend(bar);
     } else {
-      if (current.hidden) list.before(decision);
+      if (!current || current.hidden) list.before(decision);
       else current.after(decision);
       const row =
         last?.closest(".experiment-row") ||

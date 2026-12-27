@@ -77,8 +77,8 @@ def _state(directory: Path):
         and isinstance(doc.get("prompt"), dict)
         and isinstance(doc["prompt"].get("actions"), list)
         and set(doc["prompt"]["actions"])
-        <= {"run", "recheck", "prepare_data", "finish"}
-        and bool(set(doc["prompt"]["actions"]) & {"run", "recheck", "prepare_data"})
+        <= {"run", "recheck", "prepare_data", "finish", "investigate", "free", "search_public", "local_only"}
+        and bool(set(doc["prompt"]["actions"]) & {"run", "recheck", "prepare_data", "investigate", "search_public"})
         and isinstance(doc.get("execution"), dict)
     )
     if (
@@ -137,6 +137,13 @@ def _rebind_execution(stage, state, source_repo, target):
         blocker=None,
         stage="数据核对",
         execution=None,
+        investigation={**(state.get("investigation") or {}), "approved": False},
+        run_id=None,
+        paused_reason=None,
+        consent=None,
+        service_label=None,
+        can_continue=False,
+        source_check={},
         provided_data=None,
         needs_human=None,
     )

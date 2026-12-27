@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import inspect
 import os
 import re
@@ -21,6 +22,7 @@ from app.reproduction import (
 )
 from scripts import run_paper as cli
 
+from . import input_investigation, input_tools, input_observer
 from . import reader, data_inputs, experiments, ndp, recovery, repository
 from .jobs import Job, save_json
 from .repair import StudioRepair
@@ -106,6 +108,8 @@ def review(job: Job, agent, context, text: str, *, draft=None):
             checkpoint="review",
         )
         if answer["action"] == "approve":
+            if answer.get("experiments"):
+                job.update(queue_selection=answer["experiments"], queue_plan=doc)
             if ids:
                 plan = cli._select_reproduction_candidate(plan, answer["value"])
             save_json(planning / "reproduction_plan.json", plan.model_dump(mode="json"))
@@ -129,6 +133,18 @@ def _checked_build(job: Job, approved: str, build):
         nonlocal approved
         job.check()
         current = (path / "Dockerfile").read_text(encoding="utf-8")
+        if current != approved and job.current.started and job.state.get("consent"):
+            if re.search(r"(?im)^\s*(?:ADD|COPY|FROM)\s", current) and [
+                line
+                for line in current.splitlines()
+                if re.match(r"(?i)^\s*(?:ADD|COPY|FROM)\s", line)
+            ] != [
+                line
+                for line in approved.splitlines()
+                if re.match(r"(?i)^\s*(?:ADD|COPY|FROM)\s", line)
+            ]:
+                raise ValueError("环境方案改变了基础镜像或输入范围，已暂停。")
+            approved = current
         if current != approved:
             choice = job.ask(
                 "环境计划",
@@ -172,10 +188,31 @@ class _Runner:
         self.remaining = smoke_count
 
     def run(self, *, request):
-        stage = "冒烟测试" if self.remaining else "实验执行"
+        purpose = getattr(request, "purpose", None)
+        stage = (
+            "冒烟测试"
+            if purpose in {"smoke", "device", "recheck"}
+            or (not purpose and self.remaining)
+            else "实验执行"
+        )
         self.remaining = max(0, self.remaining - 1)
         self.job.log(stage, "即将执行 " + " ".join(request.command))
+        observed = (
+            stage == "实验执行"
+            and self.job.state["execution"]["data_check"].get("admission")
+            == "observe_on_run"
+        )
+        if observed:
+            hashes = json.loads(
+                (self.job.workspace / "planning/input-review.json").read_bytes()
+            )["inputs"]
+            if self.job.state["execution"]["data_check"]["state"] == "measurement":
+                hashes = None
+            request = input_observer.observe(request, hashes)
         result = self.service.run(request=request)
+        self.job.check()
+        if observed and hashes is not None:
+            input_observer.receipt(self.job, result, hashes)
         self.job.log(
             stage,
             f"运行状态 {result.status}，退出码 {result.exit_code}。{result.error_summary or ''}",
@@ -222,7 +259,7 @@ def _confirm_execution(
     if modules.runner or (spec.mounts and spec.mounts[0].read_only):
         _check_mount(spec, repo)
 
-    def inspect_data():
+    def inspect_data(previous=None):
         verified, checkout = repository.verify(
             job, selected=plan.repository_url, expected=repo
         )
@@ -232,7 +269,68 @@ def _confirm_execution(
             trial_check()
             review = data_inputs.Review("none", "示例实验使用内置数据生成流程。")
         else:
-            review = data_inputs.prepare(verified, job.workspace, plan, spec)
+            if previous and previous.info.get("observation"):
+                observed = previous.info["observation"]
+                original = data_inputs.review(
+                    repo, job.workspace, plan, spec, reuse=False
+                )
+                if previous.kind == "measurement":
+                    if (
+                        original.kind != "unknown"
+                        or original.reads.blocked
+                        or original.missing
+                        or input_investigation.fingerprint(repo, spec, original)
+                        != job.state["investigation"]["identity"]
+                    ):
+                        raise ValueError("试跑后实验文件已变化，请重新核对。")
+                    return input_investigation.measurement_review(original, observed), checkout
+                reads, error = input_tools.verify(
+                    repo, spec, observed["paths"], original.reads, observation=observed
+                )
+                if error:
+                    raise ValueError("数据与试读记录不一致。")
+                review = input_investigation.finish(
+                    job, repo, plan, spec, reads, observation=observed
+                )
+            elif previous:
+                resolved = (
+                    input_tools.replay(repo, spec) if previous.admission else None
+                )
+                review = data_inputs.prepare(
+                    verified,
+                    job.workspace,
+                    plan,
+                    spec,
+                    search=False,
+                    reuse=False,
+                    resolved=resolved,
+                )
+                if previous.kind == "public" and previous.overlay:
+                    review = data_inputs.review(
+                        previous.overlay, job.workspace, plan, spec, reuse=False
+                    )
+                    if review.ready and review.hashes == previous.hashes:
+                        review.kind = previous.kind
+                        review.info = previous.info
+                        review.overlay = previous.overlay
+            else:
+                review = input_investigation.prepare_once(job, verified, plan, spec)
+                runner = None
+                if job.current.started and modules.runner and review.kind == "unknown":
+                    image = _require_image(_docker_path(setup), tag)
+                    if not image or job.state.get("image_id") not in (None, image):
+                        raise ValueError("实验环境已变化，已暂停。")
+                    job.update(image_id=image)
+                    runner = cli.DockerSandboxRunner(
+                        workspace=job.workspace,
+                        repository_path=repo,
+                        docker_bin=_docker_path(setup),
+                        allow_gpu=False,
+                    )
+                    runner.register_cancel = job.current.register_cancel
+                review = input_investigation.resolve(
+                    job, agent, repo, plan, spec, review, runner=runner
+                )
         return review, checkout
 
     while True:
@@ -264,8 +362,25 @@ def _confirm_execution(
         if trial_check:
             question = "使用 CPU 训练一轮，容器离线运行。"
         if not review.ready:
-            question = "先补齐实验数据。核对完成后才能开始。"
+            question = "数据核对尚未完成。已保留计划和环境。"
             actions = ["recheck", "finish"]
+            if review.kind == "unknown" and not agent:
+                question = "已保留计划和环境。连接模型后可继续调查数据读取方式。"
+            if (job.state.get("source_check") or {}).get(
+                "declined"
+            ) and review.kind == "missing":
+                actions.insert(0, "search_public")
+            if (
+                review.kind == "unknown"
+                and agent
+                and (
+                    (job.state.get("investigation") or {}).get("refused")
+                    or (job.state.get("investigation") or {}).get("paused")
+                )
+            ):
+                actions.insert(0, "investigate")
+        elif review.admission == "observe_on_run":
+            question = "读取数据时会同时开始训练。将在隔离环境中核对实际使用情况。"
         elif modules.runner:
             question += (
                 " 失败时可单独选择是否使用可能收费的模型诊断。"
@@ -274,22 +389,61 @@ def _confirm_execution(
             )
         if review.kind == "single":
             details["data_check"]["filename"] = review.missing[0]
-        if review.kind in {"missing", "restricted"}:
+        if review.kind == "restricted":
             details["data_check"]["files"] = [
                 Path(path).name for path in review.missing
             ]
-        choice = job.ask(
-            "实验执行" if review.ready else "数据核对",
-            question,
-            actions,
-            execution=details,
-        )
+        if (
+            not job.current.started
+            and review.kind == "unknown"
+            and not trial_check
+            and (job.state.get("consent") or (job.state.get("investigation") or {}).get("calls", 0) >= 6)
+        ):
+            job.update(
+                execution=details,
+                paused_reason="本地检查尚未确认读取方式。继续复现后可在隔离环境试跑，计划和环境已保存。",
+                can_continue=True,
+            )
+            return None
+        if job.current.started:
+            job.update(execution=details, can_continue=False)
+            if not review.ready:
+                job.log(
+                    "数据核对",
+                    review.label,
+                    paused_reason=review.label,
+                    can_continue=False,
+                )
+                return None
+            choice = {"action": "run"}
+        else:
+            choice = job.ask(
+                "实验执行" if review.ready else "数据核对",
+                question,
+                actions,
+                execution=details,
+                kind="data",
+            )
         if choice["action"] == "finish":
             return None
+        if choice["action"] == "search_public":
+            job.update(source_check=dict(authorized=True, name=review.name))
+            continue
+        if choice["action"] == "investigate":
+            job.update(
+                investigation=dict(
+                    job.state["investigation"],
+                    refused=False,
+                    approved=False,
+                    paused=False,
+                )
+            )
+            continue
         if choice["action"] == "recheck":
             continue
-        current, latest = inspect_data()
+        current, latest = inspect_data(review)
         if current.fingerprint() != review.fingerprint() or checkout != latest:
+            job.current.started = False
             job.log("数据核对", "数据或代码已变化，请重新确认。")
             continue
         if modules.runner and (resumed or job.state.get("image_id")):
@@ -298,7 +452,28 @@ def _confirm_execution(
                 raise ValueError("镜像内容已变化，请恢复之前的镜像再继续。")
             if actual:
                 job.update(image_id=actual)
+        if review.admission == "observe_on_run" and review.overlay:
+            verified = data_inputs.review(
+                review.overlay,
+                job.workspace,
+                plan,
+                spec,
+                resolved=input_tools.replay(review.overlay, spec),
+                reuse=False,
+            )
+            if verified.fingerprint() != review.fingerprint():
+                raise ValueError("运行副本与核对记录不一致。")
+            current.overlay = review.overlay
         effective = data_inputs.bind(spec, current)
+        if (
+            current.kind == "measurement"
+            and current.info["observation"]["trial"]["status"] in {"success", "reused"}
+            and effective.smoke_commands
+        ):
+            # The same entry just completed in this image with unchanged inputs.
+            # Generated environment diagnostics add no startup evidence here.
+            effective = effective.model_copy(update={"smoke_commands": []})
+            job.log("实验执行", "试跑已完成，已确认实验可以启动。")
         save_json(
             job.workspace / "planning" / "effective-spec.json",
             effective.model_dump(mode="json"),
@@ -339,6 +514,7 @@ def _require_image(executable, tag):
 def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=None):
     if (
         resuming is None
+        and not job.state.get("consent")
         and job.ask(
             "复现计划", "生成复现计划会调用模型，可能产生费用。", ["plan", "finish"]
         )["action"]
@@ -364,6 +540,11 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
             else None
         )
         plan = review(job, agent, context, text, draft=draft)
+        if job.state.get("queue_selection"):
+            from . import queueing
+            queue = queueing.new_queue(job.state, job.state["queue_selection"])
+            job.update(queue=queue, queue_selection=None, checkpoint=None)
+            return queueing.drive(job, setup, agent, context)
     path = job.workspace / "environment"
     tag = cli._build_image_tag(job.directory.name)
     if resuming == "execution":
@@ -391,7 +572,8 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
             else "可先生成方案，构建前再核对本机运行条件。"
         )
         if (
-            job.ask(
+            not job.state.get("consent")
+            and job.ask(
                 "环境计划",
                 hint
                 + "生成运行环境方案会调用模型，可能产生费用。本步不会构建镜像或训练。",
@@ -460,12 +642,16 @@ def _prepare_image(job, agent, context, plan, tag, env, path, setup):
             else "代码归档 " + (checkout["revision"][:12] or "（无完整提交记录）")
         ),
     )
-    reply = job.ask(
-        "环境计划",
-        "确认后将构建实验环境。可能下载基础镜像和依赖包，占用本机磁盘。开始实验及付费诊断需另行确认。",
-        ["build", "finish"],
-        dockerfile=doc,
-        build_conditions=[],
+    reply = (
+        {"action": "build"}
+        if job.current.started and job.state.get("consent")
+        else job.ask(
+            "环境计划",
+            "确认后将构建实验环境。可能下载基础镜像和依赖包，占用本机磁盘。开始实验及付费诊断需另行确认。",
+            ["build", "finish"],
+            dockerfile=doc,
+            build_conditions=[],
+        )
     )
     if reply["action"] == "finish":
         return False
@@ -666,15 +852,22 @@ def _execute(
         if spec is None:
             return
         if modules.runner and not trial_check and hasattr(cli, "DockerSandboxRunner"):
-            modules = replace(
-                modules,
-                runner=cli.DockerSandboxRunner(
-                    workspace=job.workspace,
-                    repository_path=Path(spec.mounts[0].host_path),
-                    docker_bin=_docker_path(setup),
-                    allow_gpu=getattr(spec, "device", "cpu") != "cpu",
-                ),
+            sandbox = cli.DockerSandboxRunner(
+                workspace=job.workspace,
+                repository_path=Path(spec.mounts[0].host_path),
+                docker_bin=_docker_path(setup),
+                allow_gpu=getattr(spec, "device", "cpu") != "cpu",
             )
+            sandbox.register_cancel = job.current.register_cancel
+            if hasattr(modules.runner, "on_failure"):
+                modules.runner.runner = sandbox
+                modules.runner.on_failure = lambda req, failure: (
+                    input_investigation.repair_run(
+                        job, agent, sandbox, input_observer.original_request(req), failure
+                    )
+                )
+            else:
+                modules = replace(modules, runner=sandbox)
         job.log("实验执行", f"已提交 {spec.experiment_name}")
         tracked = replace(
             modules,
@@ -683,18 +876,97 @@ def _execute(
             if modules.runner
             else None,
         )
+        observing = (
+            job.state["execution"]["data_check"].get("admission") == "observe_on_run"
+        )
+        if observing:
+            tracked = replace(
+                tracked, evaluator=None, report_renderer=None,
+                metric_extractor=input_observer.ObservedMetrics(),
+            )
         output = ReproductionWorkflow(tracked).run(spec=spec, workspace=job.workspace)
         job.check()
         folder = job.workspace / "reproduction"
         folder.mkdir(exist_ok=True)
+        if (job.state.get("execution") or {}).get("data_check", {}).get(
+            "admission"
+        ) == "observe_on_run":
+            usage = (
+                "unproven"
+                if output.experiment_run and output.experiment_run.status == "success"
+                else "failed"
+            )
+            job.update(
+                execution={
+                    **job.state["execution"],
+                    "data_check": {
+                        **job.state["execution"]["data_check"],
+                        "usage": usage,
+                    },
+                }
+            )
+            if usage == "unproven":
+                from .input_observer import facts
+
+                observed = job.state["execution"]["data_check"].get("observation")
+                actual = facts(output.experiment_run)
+                usage = input_observer.compare_usage(
+                    context.repository_path,
+                    observed,
+                    actual,
+                    plan.metric,
+                    output.observations[0] if output.observations else None,
+                )
+                job.update(
+                    execution={
+                        **job.state["execution"],
+                        "data_check": {
+                            **job.state["execution"]["data_check"],
+                            "usage": usage,
+                        },
+                    }
+                )
+                if usage == "mismatch":
+                    job.log(
+                        "实验执行",
+                        "实际读取或数据划分与要求不一致，已排除本次结果。",
+                        execution_failure="mismatch",
+                        paused_reason="数据划分不符，已排除本次结果。",
+                    )
+                    return
+                if usage == "confirmed" and modules.evaluator:
+                    verdict = modules.evaluator.evaluate(
+                        targets=spec.metric_targets, observations=output.observations
+                    )
+                    output = output.model_copy(
+                        update={"verdict": verdict, "status": verdict.status}
+                    )
+                if not output.verdict:
+                    job.log("实验执行", "已保存本次测量，数据使用条件仍需核实。")
         measured = ndp.evidence(job, spec.experiment_command, output.experiment_run)
         if measured:
             save_json(folder / "ndp-check.json", measured)
             job.update(ndp_check=measured)
-        save_json(folder / "result.json", output.model_dump(mode="json"))
         from .reading import publish
 
-        publish(job, context.report, plan, job.state.get("experiment_notes"), output)
+        reports = publish(job, context.report, plan, job.state.get("experiment_notes"), output)
+        if observing:
+            for stage in output.stages:
+                if (
+                    stage.stage == "smoke_test"
+                    and stage.status == "skipped"
+                    and job.state["execution"]["data_check"]["state"] == "measurement"
+                    and job.state["execution"]["data_check"]["observation"]["trial"]["status"] == "success"
+                ):
+                    stage.message = "已通过本次试跑确认启动条件。"
+                if stage.stage == "evaluation":
+                    stage.status = "completed" if output.verdict else "skipped"
+                    stage.message = output.verdict.summary if output.verdict else "尚无足够依据比较"
+                if stage.stage == "report":
+                    stage.status = "completed"
+                    stage.message = "已生成阅读报告"
+            output.report_paths = [str(p) for p in reports]
+        save_json(folder / "result.json", output.model_dump(mode="json"))
         for stage in output.stages:
             job.log("阶段记录", f"{stage.stage} · {stage.status} · {stage.message}")
         failed = next(
@@ -710,6 +982,12 @@ def _execute(
                 "本次运行未完成，已保存记录。",
                 execution_failure=failed.stage,
             )
+            if job.current.started:
+                job.update(
+                    paused_reason="实验未完成，已保存计划和环境。请查看本次进度。",
+                    can_continue=False,
+                )
+                return
             if agent is not None and failed.stage != "dataset":
                 choice = job.ask(
                     "运行诊断",

@@ -47,7 +47,7 @@ export const states = {
   stopping: "正在停止",
 };
 export const status = (j) =>
-  `<span class="status ${j.status}">${j.status === "finished" && j.checkpoint ? { analysis: "分析完成", paper: "已保存", environment: "计划已保存", build: "待准备环境", execution: "等待执行" }[j.checkpoint] || "待继续" : states[j.status]}</span>`;
+  `<span class="status ${j.status}">${j.paused_reason && !active(j) ? "已暂停" : j.status === "finished" && j.checkpoint ? { analysis: "分析完成", paper: "已保存", environment: "计划已保存", build: "待准备环境", execution: "等待执行" }[j.checkpoint] || "待继续" : states[j.status]}</span>`;
 export const tool = (action, id, label) =>
   `<button class="tool" type="button" title="${esc(label)}" aria-label="${esc(label)}" data-click="${action}">${icon(id)}</button>`;
 export function popup(title, body) {

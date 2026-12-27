@@ -8,6 +8,9 @@ import time
 from pathlib import Path
 
 import httpx
+import asyncio
+from ...jobs import check_active
+from app.approval import HumanReviewCancelled
 
 from app import config
 from app.dsh_agent import DshAgentError, extract_json_object
@@ -255,6 +258,9 @@ def payload(item: service.Connection, prompt: str, *, testing: bool):
 def request(
     item: service.Connection, prompt: str, *, testing=False, transport=None
 ) -> str:
+    run = check_active()
+    if run and not testing and transport is None:
+        return asyncio.run(_request_job(run, item, prompt))
     deadline = 45 if testing else 360
     try:
         key = item.open_key()
@@ -346,6 +352,7 @@ def _environment(text: str, workspace: Path) -> str:
 
 def runner(item: service.Connection):
     def execute(prompt: str, workspace: Path, session_id: str):
+        check_active()
         service.checked(item.revision)
         # Workspaces and repository paths are useful locally only.
         text = prompt.replace(str(workspace), ".")
@@ -357,4 +364,97 @@ def runner(item: service.Connection):
             return _environment(request(item, text + _ENV_OUTPUT), workspace)
         return request(item, text)
 
+    execute.label = item.label
+    execute.revision = item.revision
     return execute
+
+
+async def _request_job(run, item, prompt):
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    with run.job.gate:
+        run.check()
+        run.cancel = lambda: loop.call_soon_threadsafe(task.cancel)
+    try:
+        key = item.open_key()
+        data = payload(item, prompt, testing=False)
+        if prompt.startswith("DATA_INVESTIGATION"):
+            data[
+                "max_output_tokens" if item.protocol == "responses" else "max_tokens"
+            ] = 1500
+        started = loop.time()
+        deadline = started + 360
+        progress = started + 300
+        body = bytearray()
+        pending = b""
+        seen = set()
+        async with httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(None, connect=15),
+        ) as client:
+            async with asyncio.timeout_at(deadline) as clock:
+                clock.reschedule(progress)
+                with run.job.gate:
+                    run.check()
+                    if run.job.state.get("consent"):
+                        if run.job.state["consent"] != item.revision:
+                            raise ModelError("模型服务已变化，请确认新的服务。")
+                        used = run.job.state.get("model_calls", 0)
+                        if used >= 24:
+                            raise ModelError("本次任务已达到模型调用上限。")
+                        run.job.update(model_calls=used+1)
+                    run.remote = True
+                async with client.stream(
+                    "POST",
+                    item.url,
+                    json=data,
+                    headers={
+                        "Authorization": "Bearer " + key,
+                        "Accept": "text/event-stream"
+                        if item.stream
+                        else "application/json",
+                    },
+                ) as reply:
+                    if not reply.is_success:
+                        raise ModelError(_status(reply.status_code))
+                    streaming = "text/event-stream" in reply.headers.get(
+                        "content-type", ""
+                    )
+                    async for part in reply.aiter_bytes():
+                        run.check()
+                        body.extend(part)
+                        if len(body) > _MAX_RESPONSE:
+                            raise ModelError("模型回复过长。")
+                        if streaming:
+                            pending += part
+                            advanced = False
+                            while b"\n" in pending:
+                                line, pending = pending.split(b"\n", 1)
+                                if line.startswith(b"data:") and line not in seen:
+                                    seen.add(line)
+                                    advanced |= (
+                                        bool(line[5:].strip())
+                                        and b"heartbeat" not in line
+                                    )
+                        else:
+                            advanced = bool(part.strip())
+                        if advanced:
+                            clock.reschedule(min(deadline, loop.time() + 90))
+        run.check()
+        text = read_text(bytes(body))
+        if key in text:
+            raise ModelError("响应含有敏感信息。")
+        with run.job.gate:
+            run.check()
+            run.remote = False
+        return text
+    except asyncio.CancelledError:
+        raise HumanReviewCancelled("任务已停止") from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise ModelError("等待模型回复超时，已发送的请求可能计费。") from None
+    except (httpx.HTTPError, ValueError, OSError):
+        raise ModelError("服务连接中断，未自动重试。") from None
+    finally:
+        with run.job.gate:
+            run.cancel = None

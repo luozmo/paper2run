@@ -196,9 +196,7 @@ def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode):
         )
         assert "isolated-fake-credential" not in json.dumps(state)
         session.press("approve", "B")
-        assert session.state("waiting")["plan"]["experiment_name"] == "B score"
-        assert len(calls) == 3
-        session.press("environment")
+        assert session.state("finished")["plan"]["experiment_name"] == "B score"
         assert session.state("finished")["checkpoint"] == "build"
         assert len(calls) == 4
         assert (
@@ -249,10 +247,10 @@ def test_bad_plan_retries_only_planning(tmp_path, endpoint):
         assert "private_response_marker" not in json.dumps(failure)
         session.resume(failure)
         retry = session.state("waiting")
-        assert "1 次请求" in str(retry["prompt"]) and len(calls) == 2
-        session.press("plan")
+        assert retry["prompt"]["actions"] == ["approve", "revise"]
+        assert len(calls) == 3
         assert session.state("waiting")["checkpoint"] == "review"
         assert len(calls) == 3
         session.press("approve", "A")
-        session.press("finish")
-        session.state("finished")
+        assert session.state("finished")["checkpoint"] == "build"
+        assert len(calls) == 4

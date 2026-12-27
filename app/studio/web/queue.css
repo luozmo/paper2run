@@ -1,0 +1,22 @@
+.queue { padding: 20px 0; margin-bottom: 24px; border-bottom: 1px solid #cfded8; }
+.queue .actions { display:flex; gap:10px; flex-wrap:wrap; margin:14px 0; }
+.queue .muted, .queue small { font-size:14px; color:#506461; }
+.queue-item { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px 16px; padding:18px 0; border-top:1px solid #dce5e2; }
+.queue-item label { display:flex; gap:12px; align-items:flex-start; cursor:pointer; overflow-wrap:anywhere; }
+.queue-item input { flex:none; width:18px; height:18px; margin:3px 0; accent-color:#096452; }
+.queue-item small { display:block; margin-top:4px; line-height:1.55; }
+.queue-item p,.queue-item details { grid-column:1/-1; margin:0; font-size:14px; }
+.queue-item summary { color:#096452; cursor:pointer; }
+.queue-status { text-align:right; color:#096452; }
+.queue-warning { color:#984610; }
+.queue-setup { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; margin:16px 0; padding:16px; background:#fff6e6; border-radius:8px; }
+.queue-setup p { margin:4px 0 0; font-size:14px; line-height:1.6; }
+.queue-setup > div { flex:1 1 300px; }
+.queue-warning .link { margin-left:6px; }
+.queue details .spread { padding:6px 0; }
+@media(max-width:560px) {
+ .queue .actions button { width:100%; justify-content:center; }
+ .queue-item { gap:6px 10px; }
+ .queue-item label { gap:8px; }
+ .queue-status { font-size:14px; }
+}

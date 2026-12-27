@@ -4,6 +4,7 @@ import { settings, permission } from "./settings.js";
 import { bindModel } from "./models.js";
 import { bindReport, bindRepos } from "./reading.js";
 import { bindExperiments, chosen } from "./experiments.js";
+import { rememberSelection } from "./queue.js";
 import { jobPage } from "./task.js";
 import { live, seriesPage, prepareSeries, plotSeries } from "./series.js";
 
@@ -82,6 +83,7 @@ async function route(refresh = false) {
       )
         return;
       if (job?.prompt?.id !== j.prompt?.id) modal.close();
+      if (job?.id === id && job.version > j.version) return;
       job = j;
       if (name === "series") {
         const record = j.series?.find((r) => r.id === batch);
@@ -103,14 +105,11 @@ async function route(refresh = false) {
         if (choosing) $("#batch-choice")?.focus({ preventScroll: true });
         document.title = "正式实验 · " + j.title + " · Paper2Run";
       } else {
-        const capabilities =
-          !active(j) &&
-          j.checkpoint &&
-          ["analysis", "environment", "review", "build", "execution"].includes(
-            j.checkpoint,
-          )
-            ? await api("setup")
-            : null;
+        const needsSetup = ["analysis", "environment", "review", "build", "execution"]
+          .includes(j.checkpoint);
+        const capabilities = !active(j) && (needsSetup || j.queue)
+          ? await api("setup")
+          : null;
         if (token !== epoch) return;
         page.innerHTML = jobPage(j, capabilities);
         bindRepos();
@@ -173,7 +172,7 @@ function askForm(kind) {
     submit = "重新生成";
   } else {
     title = "停止当前任务？";
-    fields = `<p>已完成的记录将保留。正在运行的外部操作可能需要等到当前步骤结束。</p>`;
+    fields = `<p>已完成的记录将保留。已发送的请求仍可能计费。</p>`;
     submit = "确认停止";
   }
   popup(
@@ -232,15 +231,19 @@ async function perform(fn) {
     document.body.removeAttribute("aria-busy");
   }
 }
-async function decide(action, value = "") {
+async function decide(action, value = "", experiments) {
   const current = job;
   const stop = action === "stop";
-  await api("jobs/" + current.id + "/" + (stop ? "stop" : "decide"), {
+  if (stop) modal.querySelector("button[type=submit]").textContent = "正在停止…";
+  const receipt = await api("jobs/" + current.id + "/" + (stop ? "stop" : "decide"), {
+    run_id: current.run_id,
     prompt: current.prompt?.id,
+    experiments,
     action,
     value,
   });
   modal.close();
+  if (stop && job?.run_id === receipt.run_id) job = {...job, ...receipt, prompt:null};
   if (job?.id === current.id) await route();
 }
 async function create(kind, body = {}) {
@@ -282,9 +285,24 @@ function upload(input, kind) {
   perform(() => create(kind, input));
 }
 document.addEventListener("click", (e) => {
+  if (job && e.target.closest("[data-model-link]")) rememberSelection(job.id);
   const el = e.target.closest("[data-click]");
   if (!el) return;
   const action = el.dataset.click;
+  if (action?.startsWith("queue-")) {
+    const all = action === "queue-all";
+    const ids = all ? job.queue.rows.filter(x => x.status !== "done").map(x => x.id)
+      : el.dataset.id ? [el.dataset.id]
+      : Array.from(document.querySelectorAll("[name=queue-pick]:checked"), x => x.value);
+    const op = all ? "start" : action.slice(6);
+    if (["start", "restart"].includes(op) && !ids.length) return notify("请先选择未完成的实验。");
+    if (job.prompt?.actions?.includes("approve")) return perform(() => decide("approve", ids[0], ids));
+    return perform(async () => {
+      const service_revision = document.querySelector(".queue")?.dataset.service;
+      await api("jobs/" + job.id + "/queue", {action:op, ids, version:job.version, service_revision});
+      await route();
+    });
+  }
   if (action === "close") return modal.close();
   if (action === "retry") return route();
   if (action === "restore") {
@@ -374,11 +392,12 @@ document.addEventListener("click", (e) => {
       modal.close();
       await route(true);
     });
-  if (action === "resume" || action === "trial")
+  if (action === "resume" || action === "trial" || action === "continue-experiment")
     return perform(async () => {
       await api("jobs/" + job.id + "/resume", {
         version: job.version,
         trial: action === "trial",
+        start_experiment: action === "continue-experiment",
       });
       await route();
     });
@@ -412,6 +431,11 @@ document.addEventListener("click", (e) => {
     return askForm(action);
   if (action === "decide") {
     const a = el.dataset.action;
+    if (a === "approve" && job.queue) {
+      const ids = Array.from(document.querySelectorAll("[name=candidate]:checked"), x => x.value);
+      if (!ids.length) return notify("请先选择实验。");
+      return perform(() => decide(a, ids[0], ids));
+    }
     let value = "";
     if (["choose", "approve", "entry"].includes(a))
       value = $('[name="candidate"]:checked')?.value;
@@ -444,7 +468,7 @@ document.addEventListener("change", (e) => {
     if (budget) budget.innerHTML = "<b>保存位置后将重新计算所需空间。</b>";
     return;
   }
-  if (e.target.name === "candidate" && $("#chosen")) {
+  if (e.target.name === "candidate" && !job?.queue && $("#chosen")) {
     $("#chosen").innerHTML = chosen(job, e.target.value);
   }
 });

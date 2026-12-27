@@ -5,7 +5,8 @@ export function settings(info, cap, id, focus) {
   const { model, system, actions, last, advice } = info;
   const task = !!id && /^[a-f0-9]{16}$/.test(id);
   const engineOnly = task && focus === "engine",
-    modelOnly = task && focus === "model";
+    modelOnly = task && focus === "model",
+    fromQueue = task && focus === "experiments";
   const button = (key, style = "secondary") =>
     actions[key]
       ? `<button class="${style}" data-click="configure" data-id="${key}" ${last.running ? "disabled" : ""}>${icon(key === "verify" || key === "check_docker" ? "rotate-ccw" : key.includes("install") ? "download" : "arrow-right")}${esc(actions[key].label)}</button>`
@@ -24,6 +25,12 @@ export function settings(info, cap, id, focus) {
   const previous = task
     ? `<a class="crumb" href="#/job/${esc(id)}">${icon("arrow-left")}返回论文任务</a>`
     : "";
+  if (fromQueue)
+    return `<a class="crumb" href="#/job/${id}">${icon("arrow-left")}返回实验列表</a>
+    <div class="page-title"><h1>配置 AI 模型</h1></div>
+    <p>${model.ready ? "模型设置已保存。返回实验列表后，可以继续运行选中的实验。" : "Paper2Run 将使用你选择的模型分析论文和代码，准备实验环境与数据。调用模型可能收费。"}</p>
+    ${modelSettings(model)}
+    ${model.ready ? `<div class="actions"><a class="primary" href="#/job/${id}">返回实验列表 ${icon("arrow-right")}</a></div>` : ""}`;
   if (modelOnly)
     return `${previous}<div class="page-title"><h1>准备生成复现计划</h1></div>
   ${modelSettings(model)}

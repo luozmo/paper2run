@@ -120,11 +120,13 @@ class Review:
     name: str = ""
     info: dict = field(default_factory=dict)
     overlay: Path | None = None
+    admission: str = ""
 
     @property
     def ready(self):
         return self.kind in {
             "included",
+            "measurement",
             "generated",
             "public",
             "imported",
@@ -135,6 +137,7 @@ class Review:
     def view(self):
         return {
             "state": self.kind,
+            "admission": self.admission or ("ready" if self.ready else "blocked"),
             "label": self.label,
             "ready": self.ready,
             "count": len(self.hashes),
@@ -142,7 +145,7 @@ class Review:
             "source": self.url,
             "name": self.name,
             "can_upload": self.kind == "single",
-            "can_import": self.kind in {"missing", "restricted", "unknown", "conflict"},
+            "can_import": self.kind in {"missing", "restricted"},
             "can_search": bool(
                 self.name and self.kind in {"missing", "unknown", "single"}
             ),
@@ -153,6 +156,10 @@ class Review:
         return {
             "state": self.kind,
             "inputs": self.hashes,
+            "configs": {
+                k: hashlib.sha256(v.encode()).hexdigest()
+                for k, v in self.reads.configs.items()
+            },
             "source": self.info,
             "entry_files": {
                 k: hashlib.sha256(v.encode("utf-8")).hexdigest()
@@ -161,13 +168,13 @@ class Review:
         }
 
 
-def review(repo, workspace, plan, spec):
+def review(repo, workspace, plan, spec, *, resolved=None, reuse=True):
     """The actual entry and its working directory take precedence over an empty local hint."""
     mode = plan.dataset_plan
     request = spec.dataset_request
     name = plan.dataset or (request.name if request else "")
     before = getattr(getattr(spec, "pipeline", None), "before", []) or []
-    reads = inspect_inputs(
+    reads = resolved or inspect_inputs(
         repo,
         spec.experiment_command or [],
         getattr(spec, "experiment_subdir", "."),
@@ -199,7 +206,7 @@ def review(repo, workspace, plan, spec):
     )
     if reads.paths:
         if reads.unknown:
-            return result("unknown", "部分读取路径仍需核实。请检查实验入口及数据说明。")
+            return result("unknown", "部分读取路径仍需核实。")
         if any(
             not any(path == n or path.endswith("/" + n) for path in reads.paths)
             for n in names
@@ -312,7 +319,7 @@ def review(repo, workspace, plan, spec):
                 }
             except (OSError, InvalidData):
                 return result("conflict", "发现了同名文件，但格式或校验不符。")
-            if reuse_data(repo, workspace, plan, request):
+            if reuse and reuse_data(repo, workspace, plan, request):
                 return review(repo, workspace, plan, spec)
             return result("conflict", "发现同名文件，无法确认是否与已有材料一致。")
         missing = names
@@ -349,8 +356,8 @@ def review(repo, workspace, plan, spec):
     )
 
 
-def prepare(repo, workspace, plan, spec, *, search=True):
-    check = review(repo, workspace, plan, spec)
+def prepare(repo, workspace, plan, spec, *, search=True, resolved=None, reuse=True):
+    check = review(repo, workspace, plan, spec, resolved=resolved, reuse=reuse)
     if check.ready or check.kind == "conflict" or check.reads.unknown:
         return check
     if any(p.startswith("/datasets/") for p in check.missing):
@@ -382,8 +389,11 @@ def prepare(repo, workspace, plan, spec, *, search=True):
                 key: info[key]
                 for key in ("license", "version", "doi", "rows", "authors")
             }
+            check.info["publisher"] = info.get(
+                "publisher", "GitHub" if "github.com/" in info["source"] else "Zenodo"
+            )
             check.url = info["source"]
-            check.label = f"已从 UCI 获取并核对 {info['rows']} 条记录。使用许可为 {info['license']}。"
+            check.label = f"已从公开发布页获取并核对 {info['rows']} 条记录。使用许可为 {info['license']}。"
         except catalog.Unavailable as exc:
             check.label = str(exc)
             if "申请" in check.label:
@@ -469,7 +479,7 @@ def record(job, review):
 
 def bind(spec, review):
     """Never edit a signed checkpoint or trust an older single-file request blindly."""
-    if review.kind not in {"included", "generated", "public", "imported"}:
+    if review.kind not in {"included", "measurement", "generated", "public", "imported"}:
         return spec
     if review.kind in {"public", "imported"} and not review.overlay:
         raise InvalidData("尚未核实运行目录。")

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from app.reproduction import builder as builder_module
 from app.reproduction.builder import build_docker_image
@@ -33,6 +36,25 @@ def _prepare_layout(tmp_path: Path) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     return environment_dir, repository_dir
+
+
+@pytest.mark.parametrize("same_job", [True, False])
+def test_queue_build_context(tmp_path, same_job):
+    base, repo = _prepare_layout(tmp_path)
+    root = base.parent / "runs" / "0123456789ab" / "environment"
+    root.mkdir(parents=True)
+    if not same_job:
+        repo = tmp_path / "jobs" / "job-2" / "repositories" / "other"
+        repo.mkdir(parents=True)
+    (root / "environment_plan.json").write_text(
+        json.dumps({"build_context": os.path.relpath(repo, root)}),
+        encoding="utf-8",
+    )
+    if same_job:
+        assert builder_module._resolve_build_context(root) == repo
+    else:
+        with pytest.raises(ValueError, match="Build context must stay"):
+            builder_module._resolve_build_context(root)
 
 
 def test_build_uses_repository_root_as_context(

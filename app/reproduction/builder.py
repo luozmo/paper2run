@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -130,10 +131,15 @@ def _resolve_build_context(root: Path) -> Path:
         raise ValueError(f"Build context directory does not exist: {context}")
 
     inside_environment = context == root or root in context.parents
-    repositories_root = (root.parent.parent / "repositories").resolve()
+    workspace = root.parent
+    # A queued experiment stores its environment in workspace/runs/<batch>/.
+    if workspace.parent.name == "runs" and re.fullmatch(r"[0-9a-f]{12}", workspace.name):
+        workspace = workspace.parent.parent
+    repositories_root = workspace.parent / "repositories"
     inside_repositories = (
         root.name == "environment"
-        and root.parent.name == "workspace"
+        and workspace.name == "workspace"
+        and repositories_root.resolve() == repositories_root
         and repositories_root in context.parents
     )
     if not (inside_environment or inside_repositories):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 import re
 import threading
 import uuid
@@ -36,12 +37,50 @@ def public(text: object) -> str:
 
 
 def save_json(path: Path, value: object) -> None:
-    temp = path.with_suffix(".tmp")
+    temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     temp.write_text(
         json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False),
         encoding="utf-8",
     )
-    temp.replace(path)
+    run = active_run.get()
+    if run:
+        with run.job.gate:
+            run.check()
+            temp.replace(path)
+    else:
+        temp.replace(path)
+
+
+class Run:
+    def __init__(self, job):
+        self.job = job
+        self.id = uuid.uuid4().hex
+        self.cancelled = threading.Event()
+        self.done = threading.Event()
+        self.cancel = None
+        self.remote = False
+        self.started = False
+
+    def register_cancel(self, callback):
+        with self.job.gate:
+            self.cancel = callback
+            if self.cancelled.is_set() and callback:
+                callback()
+            return self.cancelled.is_set()
+
+    def check(self):
+        if self.cancelled.is_set() or self.job.current is not self:
+            raise HumanReviewCancelled("任务已由用户停止")
+
+
+active_run = ContextVar("active_run", default=None)
+
+
+def check_active():
+    run = active_run.get()
+    if run:
+        run.check()
+    return run
 
 
 class Job:
@@ -50,6 +89,7 @@ class Job:
         self.state = state
         self.gate = threading.Condition()
         self.reply: dict | None = None
+        self.current = None
 
     @property
     def workspace(self) -> Path:
@@ -84,6 +124,7 @@ class Job:
                     self.state.get("plan") or self.state.get("result") or {}
                 ).get("experiment_name", "")
                 brief_state["checkpoint"] = self.state.get("checkpoint")
+                brief_state["paused_reason"] = self.state.get("paused_reason")
                 brief_state["sample"] = self.state.get("sample")
                 return brief_state
             # Return detached data: the HTTP thread serializes after unlocking.
@@ -91,6 +132,7 @@ class Job:
 
     def check(self) -> None:
         with self.gate:
+            check_active()
             if self.state["status"] == "stopping":
                 raise HumanReviewCancelled("任务已由用户停止")
 
@@ -115,21 +157,29 @@ class Job:
         actions: list[str],
         *,
         options: list[str] | None = None,
+        kind: str = "",
         **updates,
     ) -> dict:
         with self.gate:
             self.reply = None
             prompt = {
                 "id": uuid.uuid4().hex,
+                "kind": kind,
                 "text": question,
                 "actions": actions,
                 "options": options or [],
             }
             self.log(stage, question, status="waiting", prompt=prompt, **updates)
             self.gate.wait_for(
-                lambda: self.reply is not None or self.state["status"] == "stopping"
+                lambda: (
+                    self.reply is not None
+                    or self.state["status"] in {"stopping", "stopped"}
+                    or (active_run.get() and active_run.get().cancelled.is_set())
+                )
             )
             self.check()
+            if self.state["status"] == "stopped":
+                raise HumanReviewCancelled("任务已停止")
             assert self.reply is not None
             return self.reply
 
@@ -156,18 +206,69 @@ class Job:
                 raise ValueError("请从当前候选中选择。")
             if action in {"answer", "revise", "rename", "manual"} and not value.strip():
                 raise ValueError("请先填写内容。")
-            self.reply = {"action": action, "value": value.strip()}
+            reply = {"action": action, "value": value.strip()}
+            if action == "approve" and body.get("experiments") and self.state.get("source") in {"pdf", "dsh"}:
+                from .queueing import selection
+                options = selection(self.state["plan"], body["experiments"])
+                if value != options[0]:
+                    raise ValueError("请选择有效的实验。")
+                reply["experiments"] = options
+            self.reply = reply
+            if action == "approve" and self.current and self.state.get("consent"):
+                self.current.started = True
             self._save(prompt=None, status="running")
             self.gate.notify_all()
 
-    def stop(self) -> None:
+    def stop(self, run_id=None):
         with self.gate:
+            if run_id and run_id != self.state.get("run_id"):
+                raise Conflict("任务已重新开始，请刷新。")
+            if self.state["status"] == "stopped":
+                return self.snapshot()
             if self.state["status"] not in {"waiting", "running"}:
-                raise Conflict("任务正在停止或已经结束。")
-            self._save(status="stopping", prompt=None)
-            self.gate.notify_all()
+                raise Conflict("任务已结束。")
+            run = self.current
+            if run:
+                run.cancelled.set()
+                if run.cancel:
+                    run.cancel()
+            self.reply = None
+            self._save(
+                status="stopped", prompt=None, remote_pending=bool(run and run.remote)
+            )
+            return self.snapshot()
 
-    def run(self, target: Callable[[Job], None]) -> None:
+    def launch(self, target, *, start_experiment=False):
+        previous = self.current
+        run = self.current = Run(self)
+        run.started = start_experiment
+        self._save(run_id=run.id, remote_pending=False, paused_reason=None)
+        threading.Thread(
+            target=self.run,
+            args=(target, run, previous),
+            daemon=True,
+            name=self.directory.name,
+        ).start()
+
+    def run(self, target: Callable[[Job], None], run=None, previous=None) -> None:
+        if run is None:
+            run = self.current = Run(self)
+            self._save(run_id=run.id)
+        token = active_run.set(run)
+        try:
+            # A resumed job shares its workspace with legacy writers. Wait only
+            # for this job's predecessor, never hold the global scheduler.
+            if previous:
+                previous.done.wait()
+            run.check()
+            self._work(target)
+        except HumanReviewCancelled:
+            pass
+        finally:
+            active_run.reset(token)
+            run.done.set()
+
+    def _work(self, target):
         end = "finished"
         error = ""
         try:
@@ -189,8 +290,8 @@ class Job:
         except Exception as exc:  # noqa: BLE001 - worker boundary must always leave ACTIVE
             end, error = "error", public(exc) or type(exc).__name__
         with self.gate:
-            if self.state["status"] == "stopping":
-                end, error = "stopped", ""
+            if self.state["status"] in {"stopping", "stopped"}:
+                return
             self._save(status=end, prompt=None, error=error)
 
 
@@ -233,15 +334,13 @@ class Jobs:
         if any(job.state["status"] in ACTIVE for job in self.jobs.values()):
             raise Conflict("已有任务进行中，请先完成或停止该任务。")
 
-    def resume(self, job, version, target):
+    def resume(self, job, version, target, *, start_experiment=False):
         with self.lock, job.gate:
             if job.state["version"] != version or not job.state.get("checkpoint"):
                 raise Conflict("进度已改变，请刷新后再试。")
             self.require_idle()
             job._save(status="running", prompt=None, error="", needs_human=None)
-            threading.Thread(
-                target=job.run, args=(target,), daemon=True, name=job.directory.name
-            ).start()
+            job.launch(target, start_experiment=start_experiment)
 
     def start(self, source: str, title: str, target: Callable[[Job], None]) -> Job:
         with self.lock:
@@ -266,7 +365,5 @@ class Jobs:
             job.workspace.mkdir(parents=True)
             job.log("准备", "任务已创建")
             self.jobs[key] = job
-            threading.Thread(
-                target=job.run, args=(target,), daemon=True, name=key
-            ).start()
+            job.launch(target)
             return job

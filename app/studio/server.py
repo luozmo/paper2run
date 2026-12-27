@@ -348,7 +348,8 @@ class Handler(BaseHTTPRequestHandler):
                         snapshot["series"] = self.server.series.list(job)
                     from .reader import display
 
-                    return self.respond({**display(snapshot), "files": list(files)})
+                    from .queueing import view
+                    return self.respond({**display(snapshot), "queue": view(snapshot, job), "files": list(files)})
                 if match[2] == "diagnostics":
                     return self.send_bytes(
                         recovery.export(job),
@@ -536,12 +537,15 @@ class Handler(BaseHTTPRequestHandler):
             )
         else:
             match = re.fullmatch(
-                r"/api/jobs/([0-9a-f]{16})/(stop|decide|restart|resume)", path
+                r"/api/jobs/([0-9a-f]{16})/(stop|decide|restart|resume|queue)", path
             )
             if not match:
                 raise KeyError()
             job = jobs.jobs[match[1]]
-            if match[2] == "resume":
+            if match[2] == "queue":
+                from .queueing import command
+                command(jobs, job, self.server.setup, json.loads(self.body(65536)))
+            elif match[2] == "resume":
                 request = json.loads(self.body(1024))
                 if not isinstance(request, dict):
                     raise ValueError("请求无效。")
@@ -556,7 +560,11 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     resume = papers.resume
                 jobs.resume(
-                    job, request.get("version"), lambda j: resume(j, root, setup)
+                    job,
+                    request.get("version"),
+                    lambda j: resume(j, root, setup),
+                    start_experiment=request.get("start_experiment") is True
+                    and job.state["checkpoint"] == "execution",
                 )
             elif match[2] == "restart":
                 source = job.state["source"]
@@ -590,5 +598,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("提交内容无效。")
                 job.decide(decision)
             else:
-                job.stop()
+                body = json.loads(self.body(1024))
+                if not isinstance(body, dict) or not body.get("run_id"):
+                    raise ValueError("请刷新后停止任务。")
+                stopped = job.stop(body["run_id"])
+                return self.respond(
+                    {
+                        k: stopped[k]
+                        for k in ("id", "version", "status", "run_id", "remote_pending")
+                    }
+                )
         return self.respond({"id": job.directory.name})
