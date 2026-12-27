@@ -197,6 +197,10 @@ def probe(job, repo, spec, runner):
             "trial": {"status": "timeout", "seconds": result.duration_seconds,
                       "limit": request.timeout_seconds, "measurements": []},
         }
+    if result.status == "failed" and result.exit_code not in (None, 125, 126, 127):
+        # The interpreter ran. Its failure belongs to runtime diagnosis.
+        return {"paths": [], "incomplete": True,
+                "trial": {"status": "failed", "seconds": result.duration_seconds, "measurements": []}}
     if result.status != "success":
         return None
     record = facts(result) or {"paths": [], "incomplete": True}

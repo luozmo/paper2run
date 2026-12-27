@@ -314,7 +314,7 @@ def _confirm_execution(
                         review.info = previous.info
                         review.overlay = previous.overlay
             else:
-                review = input_investigation.prepare_once(job, verified, plan, spec)
+                review = input_investigation.prepare_once(job, verified, plan, spec, agent)
                 runner = None
                 if job.current.started and modules.runner and review.kind == "unknown":
                     image = _require_image(_docker_path(setup), tag)
@@ -823,7 +823,8 @@ def _execute(
                 spec.warnings = []
                 spec.device = "cpu"
             else:
-                experiments.choose_command(job, spec)
+                experiments.choose_command(job, spec, agent=agent, repo=context.repository_path,
+                                           inspection=context.report.repo_inspection)
             if ndp.epochs(job, spec.experiment_command) and hasattr(
                 spec, "writable_copy"
             ):
@@ -877,7 +878,7 @@ def _execute(
             else None,
         )
         observing = (
-            job.state["execution"]["data_check"].get("admission") == "observe_on_run"
+            job.state["execution"]["data_check"].get("admission") in {"observe_on_run", "bundle"}
         )
         if observing:
             tracked = replace(
@@ -888,9 +889,7 @@ def _execute(
         job.check()
         folder = job.workspace / "reproduction"
         folder.mkdir(exist_ok=True)
-        if (job.state.get("execution") or {}).get("data_check", {}).get(
-            "admission"
-        ) == "observe_on_run":
+        if observing:
             usage = (
                 "unproven"
                 if output.experiment_run and output.experiment_run.status == "success"
@@ -934,7 +933,7 @@ def _execute(
                         paused_reason="数据划分不符，已排除本次结果。",
                     )
                     return
-                if usage == "confirmed" and modules.evaluator:
+                if usage == "confirmed" and modules.evaluator and not getattr(output.experiment_run, "patch_paths", None):
                     verdict = modules.evaluator.evaluate(
                         targets=spec.metric_targets, observations=output.observations
                     )

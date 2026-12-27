@@ -356,7 +356,7 @@ def review(repo, workspace, plan, spec, *, resolved=None, reuse=True):
     )
 
 
-def prepare(repo, workspace, plan, spec, *, search=True, resolved=None, reuse=True):
+def prepare(repo, workspace, plan, spec, *, search=True, resolved=None, reuse=True, choose=None):
     check = review(repo, workspace, plan, spec, resolved=resolved, reuse=reuse)
     if check.ready or check.kind == "conflict" or check.reads.unknown:
         return check
@@ -382,18 +382,25 @@ def prepare(repo, workspace, plan, spec, *, search=True, resolved=None, reuse=Tr
         and search
     ):
         try:
-            content, info = catalog.obtain(check, workspace, expected)
-            files[check.missing[0]] = content
+            if len(check.missing) > 1 and not expected:
+                from .public_search import bundle
+                files, info = bundle(check, choose)
+                check.admission = "bundle"
+            else:
+                content, info = catalog.obtain(check, workspace, expected)
+                files[check.missing[0]] = content
             check.kind = "public"
             check.info = {
                 key: info[key]
                 for key in ("license", "version", "doi", "rows", "authors")
+                if key in info
             }
             check.info["publisher"] = info.get(
                 "publisher", "GitHub" if "github.com/" in info["source"] else "Zenodo"
             )
             check.url = info["source"]
-            check.label = f"已从公开发布页获取并核对 {info['rows']} 条记录。使用许可为 {info['license']}。"
+            quantity = f"{info['rows']} 条记录" if "rows" in info else f"{len(files)} 份文件"
+            check.label = f"已从公开发布页获取并核对 {quantity}。使用许可为 {info['license']}。"
         except catalog.Unavailable as exc:
             check.label = str(exc)
             if "申请" in check.label:

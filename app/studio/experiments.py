@@ -165,10 +165,18 @@ def overview(plan: ReproductionPlan, repo: Path | None = None) -> dict:
     return result
 
 
-def choose_command(job: Job, spec):
-    """Only decide among executable candidates already checked by the team's builder."""
+def choose_command(job: Job, spec, *, agent=None, repo=None, inspection=None):
+    """Ranking supplies hints. The agent can inspect the original repository."""
     candidates = getattr(spec, "command_candidates", []) or []
-    if spec.experiment_command or not candidates:
+    if spec.experiment_command:
+        return
+    if (agent and repo and inspection and job.current and job.current.started
+            and job.state.get("consent")
+            and job.state["consent"] == getattr(getattr(agent, "_runner", None), "revision", None)):
+        from .launch import resolve
+        resolve(job, spec, agent, repo, inspection)
+        return
+    if not candidates:
         return
     directories = spec.candidate_subdirs or ["."] * len(candidates)
     pipelines = spec.candidate_pipelines or [None] * len(candidates)

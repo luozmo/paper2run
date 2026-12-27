@@ -547,7 +547,8 @@ def _prepare(parent, child, plan, context, setup, agent, row):
             )
             if not spec:
                 raise ValueError("尚未生成可用的实验配置。")
-            experiments.choose_command(child, spec)
+            experiments.choose_command(child, spec, agent=agent, repo=repo,
+                                       inspection=context.report.repo_inspection)
         finally:
             if hasattr(modules.dataset, "close"):
                 modules.dataset.close()
@@ -615,6 +616,10 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
         )
         if seed is not None and not policy["seeds"]:
             valid = False
+        patched = bool(result["experiment_run"].get("patch_paths"))
+        if patched:
+            valid = False
+            row["repaired"] = True
         row["runs"].append(
             dict(
                 value=metric["value"],
@@ -631,6 +636,8 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
     row["status"] = "done"
     if stats["value"] is None or not policy["known"]:
         row["verdict"] = "论文的统计要求尚未明确，已保留实测值。"
+    elif row.get("repaired"):
+        row["verdict"] = "实验使用了修复后的代码副本，已保留成绩，仍需核实实验条件。"
     elif not all(r["verified"] for r in row["runs"]):
         row["verdict"] = "尚未确认数据和评价条件一致，暂不判断复现成功。"
     elif (

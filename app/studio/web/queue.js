@@ -1,8 +1,9 @@
 import {esc, icon} from "./ui.js";
 
 const labels = {new:"未运行",pending:"排队中",running:"运行中",paused:"已暂停",failed:"未完成",done:"已完成"};
-const needsModel = row => row.status === "failed" &&
-  row.reason === "本机没有这项实验的可复用配置。连接模型服务后可自动准备。";
+const missingLaunch = row => row.status === "failed" && row.reason === "没有找到对应的实验命令。";
+const needsModel = row => missingLaunch(row) || (row.status === "failed" &&
+  row.reason === "本机没有这项实验的可复用配置。连接模型服务后可自动准备。");
 
 let returningSelection;
 
@@ -50,7 +51,8 @@ export function experimentQueue(j, connection) {
       <small>论文 · ${esc(target.name)}　${esc(target.paper_value_text)}${esc(target.unit || "")}</small>
       ${step ? `<small>${step}</small>` : ""}</span></label>
       <div class="queue-status"><b>${metric || state}</b><small>${metric && p.aggregate==="mean" ? "平均值 · " : ""}${p.internal ? "脚本汇总" : p.known ? r.runs.length+" / "+total+" 次" : "单次测量"}</small></div>
-      ${waiting ? `<p class="queue-warning">需要 AI 模型准备实验环境和数据。<a class="link" ${settings}>去配置 AI 模型 ${icon("arrow-right")}</a></p>`
+      ${missingLaunch(r) && !running && !history ? `<p class="queue-warning">上次未能确定实验的启动方式，尚未开始训练。${connection ? "再次运行时，AI 会查阅作者的说明和代码。" : `<a class="link" ${settings}>去配置 AI 模型 ${icon("arrow-right")}</a>`}</p>`
+        : waiting ? `<p class="queue-warning">需要 AI 模型准备实验环境和数据。<a class="link" ${settings}>去配置 AI 模型 ${icon("arrow-right")}</a></p>`
         : previousSetup ? ""
         : r.reason || r.verdict ? `<p class="${r.reason?"queue-warning":""}">${esc(r.reason || r.verdict)}</p>` : ""}
       ${r.runs.length ? `<details><summary>查看测量记录 ${icon("chevron-down")}</summary>

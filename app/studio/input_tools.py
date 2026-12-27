@@ -264,7 +264,7 @@ def run_check(job, repo, spec, runner, source):
             command=[
                 "python",
                 spec.workdir + "/p2r_check.py",
-                *getattr(spec, "experiment_command", getattr(spec, "command", []))[2:],
+                *(getattr(spec, "experiment_command", getattr(spec, "command", [])) or [])[2:],
             ],
             timeout_seconds=min(15, spec.timeout_seconds),
         )

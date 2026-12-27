@@ -78,6 +78,57 @@ def search(name):
             yield source, None
 
 
+def bundle(review, choose=None):
+    """Fetch a complete, cited release without mixing records or versions."""
+    facts = " ".join(review.reads.documented).casefold()
+    wanted = {path.rsplit("/", 1)[-1]: path for path in review.missing}
+    if len(wanted) != len(review.missing) or review.hashes:
+        raise Unavailable("缺少能够确认同一版本的完整文件组。")
+    for provider, rows in search(review.name):
+        if provider != "Zenodo" or not rows:
+            continue
+        for row in rows:
+            metadata = row.get("metadata") or {}
+            version = str(metadata.get("version", "")).lstrip("v")
+            doi = str(metadata.get("doi") or "")
+            license_id = (metadata.get("license") or {}).get("id")
+            if (not doi or not version
+                    or (review.reads.versions and review.reads.versions != {version})
+                    or metadata.get("access_right") != "open"
+                    or license_id not in {"cc-by-4.0", "cc-zero"}):
+                continue
+            files = {f["key"]: f for f in row.get("files", [])}
+            mapping = {name: name for name in wanted}
+            if doi.casefold() not in facts or not wanted.keys() <= files.keys():
+                if not choose:
+                    continue
+                mapping = choose(metadata, list(files)[:100], list(wanted))
+                if not isinstance(mapping, dict) or set(mapping) != set(wanted):
+                    continue
+            if (not all(isinstance(name, str) and name in files for name in mapping.values())
+                    or len(set(mapping.values())) != len(wanted)):
+                continue
+            if sum(int(files[name]["size"]) for name in mapping.values()) > LIMIT:
+                raise Unavailable("已找到配套文件，文件总量超过自动下载上限。")
+            source = f"https://zenodo.org/api/records/{int(row['id'])}"
+            group = {}
+            for target, name in mapping.items():
+                ref = files[name]
+                if not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
+                    raise Unavailable("发布文件名无法核实。")
+                size = int(ref["size"])
+                if not 0 < size <= LIMIT:
+                    raise Unavailable("发布文件大小异常。")
+                content = download(f"{source}/files/{quote(name)}/content", size)
+                checksum = "md5:" + hashlib.md5(content, usedforsecurity=False).hexdigest()
+                if len(content) != size or checksum != ref.get("checksum"):
+                    raise Unavailable("下载文件与发布记录不一致，未使用本组数据。")
+                group[wanted[target]] = content
+            return group, dict(license=license_id, version=version, doi=doi,
+                               publisher=provider, source=source)
+    raise Unavailable(f"实验需要 {len(wanted)} 份配套数据，尚未找到能核实版本和格式的完整来源。")
+
+
 def zenodo(row, review, expected):
     metadata = row["metadata"]
     if normalize(metadata["title"]) != normalize(review.name):

@@ -381,6 +381,8 @@ class ReproductionWorkflow:
                     time.monotonic(),
                 )
             )
+        elif experiment_run and getattr(experiment_run, "patch_paths", None):
+            stages.append(_stage("evaluation", "skipped", "本次使用修复副本，保留测量值，暂不自动判定。", time.monotonic()))
         elif not observations or not spec.metric_targets:
             stages.append(
                 _stage(

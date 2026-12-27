@@ -316,7 +316,7 @@ def read_group(root, mode):
 
 
 @pytest.mark.skipif(not os.getenv("STUDIO_R4"), reason="isolated Docker")
-@pytest.mark.parametrize("monitored", [False, True])
+@pytest.mark.parametrize("monitored", [False, True, "startup_error"])
 def test_runtime_repair(tmp_path, monkeypatch, monitored):
     key, folder = task(tmp_path)
     repo = folder / "repositories/synthetic-regression"
@@ -339,6 +339,7 @@ def test_runtime_repair(tmp_path, monkeypatch, monitored):
             "path = next(Path('../../observations').glob('train*.csv'))\n"
             "print(path.read_bytes())",
         )
+    if monitored is True:
         monkeypatch.setattr(input_observer, "probe", lambda *args: {
             "paths": [], "incomplete": True,
             "trial": {"status": "timeout", "limit": 20, "measurements": []},
