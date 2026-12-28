@@ -60,6 +60,7 @@ class Run:
         self.cancel = None
         self.remote = False
         self.started = False
+        self.attempt_calls = 0
 
     def register_cancel(self, callback):
         with self.job.gate:
@@ -213,6 +214,7 @@ class Job:
                 if value != options[0]:
                     raise ValueError("请选择有效的实验。")
                 reply["experiments"] = options
+                reply["mode"] = body.get("mode","paper")
             self.reply = reply
             if action == "approve" and self.current and self.state.get("consent"):
                 self.current.started = True

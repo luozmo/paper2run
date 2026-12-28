@@ -297,12 +297,8 @@ class WorkbenchRenderer:
                     plain(plan.experiment_name),
                     plain(item.get("task")),
                     plain(item.get("difference")),
-                    "论文目标 "
-                    + plain(plan.metric.name)
-                    + " "
-                    + str(plan.metric.paper_value)
-                    + " "
-                    + plain(plan.metric.unit),
+                    *[f"论文报告值 {plain(m.name)} {m.paper_value} {plain(m.unit)}" for m in plan.targets],
+                    *[plain(label) for label in plan.expected_outputs],
                     plain(item.get("meaning")),
                     plain(item.get("location")),
                 ],
@@ -357,7 +353,30 @@ class WorkbenchRenderer:
                 row = queue["rows"].get(key, {})
                 values = row.get("runs", [])
                 stats = row.get("summary", {})
-                metric = item["metric"]
+                if "measurements" in row:
+                    body = []
+                    for block in row.get("sections", []):
+                        body.extend([plain(block["title"]),plain(block["body"])])
+                    for point in row["measurements"]:
+                        unit = plain(point["unit"])
+                        body.append(plain(point["name"]))
+                        if point.get("reference") is not None:
+                            body.append(f"论文报告值 {point['reference']}{unit}")
+                        if point["value"] is not None:
+                            body.append(f"本次汇总 {point['value']:.6g}{unit}")
+                        if point["spread"] is not None:
+                            body.append(f"标准差 {point['spread']:.6g}")
+                        body.append("各次记录 " + "，".join("未记录" if v is None else f"{v:.6g}{unit}" for v in point["values"]))
+                    for i,run in enumerate(values,1):
+                        if run.get("files"):
+                            body.append(f"第 {i} 次产出 " + "、".join(plain(f["name"]) for f in run["files"]))
+                    body.append(row.get("verdict") or row.get("reason") or "已保存进度")
+                    section(plain(item["experiment_name"]),body)
+                    continue
+                metric = item.get("metric") or {}
+                if not metric or any("value" not in v for v in values):
+                    section(plain(item["experiment_name"]),[row.get("reason") or ("已保存进度" if row else "未运行")])
+                    continue
                 unit = metric.get("unit") or ""
                 body = [f"论文报告 · {plain(metric['name'])} {metric['paper_value']}{unit}"]
                 if stats.get("value") is not None:

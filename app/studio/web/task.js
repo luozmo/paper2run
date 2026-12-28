@@ -295,7 +295,7 @@ function results(j) {
     run = r.experiment_run,
     v = r.verdict;
   const inconclusive =
-    run?.status === "success" ? "实验已运行，尚无复现结论" : "尚无复现结论";
+    run?.status === "success" ? "实验运行完成" : "本次运行未完成";
   const failure = r.stages.find((s) => s.status === "failed");
   const uncertain =
     v &&
@@ -332,7 +332,7 @@ function results(j) {
 
  </div>
  ${j.ndp_check ? note(j.ndp_check.issue || "第 " + j.ndp_check.epochs + " 轮测试 MSE 为 " + num(j.ndp_check.mse) + "。" + j.ndp_check.note, "warn") : ""}
- ${j.execution?.data_check?.usage === "unproven" ? note(r.observations.length ? "尚未确认实验所用的数据和论文一致，暂不判断是否复现成功。" : "实验已经运行，暂未识别出可比较的指标。") : ""}
+ ${j.execution?.data_check?.usage === "unproven" ? note(r.observations.length ? "以下为本次实测值。现有记录缺少实验实际读取的数据版本。" : "本次运行未记录可对比的数值。") : ""}
  ${metrics(r, j.source === "import", j.execution?.data_check?.usage === "unproven" ? j.plan?.metric : null)}
  ${j.measurements?.length ? facts(j.measurements.map(o=>["试跑 · "+o.name,num(o.value)+(o.unit === "%" ? "%" : "")])) : ""}
  ${detail("各阶段状态", r.stages.map((s) => `<div class="stage"><strong>${stageName[s.stage]}</strong><span>${stageStatus[s.status]}</span></div>`).join(""), !v || !!failure)}
@@ -371,7 +371,7 @@ function report(j) {
 }
 function pipeline(j) {
   const queued = j.queue && j.queue.phase !== "idle";
-  const steps = ["论文分析", "复现计划", "环境准备", !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "结果对比"];
+  const steps = ["论文分析", "复现计划", "环境准备", !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "复现结果"];
   const i = queued ? (j.queue.phase === "finished" ? 4 : /环境/.test(j.stage) ? 2 : 3) : j.result
     ? 4
     : j.checkpoint==="execution" || /执行|数据准备|冒烟/.test(j.stage)
@@ -432,7 +432,7 @@ export function jobPage(j, setup) {
     body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.remote_pending ? "本地已停止。服务商可能仍在处理已发送的请求，并可能计费。" : j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
   else body = j.result ? results(j) : report(j);
   if (j.queue && !j.prompt && (j.result || j.queue.phase !== "idle")) {
-    const old = j.result ? (j.queue.phase === "idle" ? results(j) : detail("此前单次实验结果", results(j), false)) : "";
+    const old = j.result ? detail("此前单次实验结果", results(j), false) : "";
     body = experimentQueue(j, setup?.model?.connection) + old;
   }
   return `<a href="#/" class="crumb">${icon("arrow-left")}工作台</a>

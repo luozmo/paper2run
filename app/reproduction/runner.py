@@ -169,6 +169,7 @@ class DockerSandboxRunner:
     ) -> None:
         self.workspace = workspace.resolve()
         self.repository = repository_path.resolve()
+        self.public_dataset: Path | None = None
         self.docker = docker_bin
         self.register_cancel = None
         self.allow_gpu = allow_gpu
@@ -229,6 +230,9 @@ class DockerSandboxRunner:
             if dest == request.workdir:
                 if source != self.repository or not source.is_dir():
                     raise ValueError("仓库挂载超出授权范围")
+            elif dest == "/datasets" and self.public_dataset is not None:
+                if source != self.public_dataset or not source.is_dir():
+                    raise ValueError("实验数据目录与本次分配的位置不符")
             elif dest == "/datasets" or dest == f"/datasets/{source.name}":
                 if (not source.is_relative_to(data_root) or source == data_root
                         or (dest == "/datasets") != source.is_dir()

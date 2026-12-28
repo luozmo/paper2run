@@ -124,7 +124,10 @@ def view(state, job=None):
     item = inspect(state, job)
     if not item:
         return None
-    return {**item, "message": CAUSES[item["code"]], "base_label": BASE[item["base"]]}
+    message = CAUSES[item["code"]]
+    if item["code"] == "connection":
+        message = state.get("connection_issue") or message
+    return {**item, "message": message, "base_label": BASE[item["base"]]}
 
 
 def export(job: Job):
@@ -150,18 +153,26 @@ def export(job: Job):
 
 def local_ready(job, setup, *, force=False, required=True):
     status = setup.view(refresh=True)["system"]
-    check = getattr(getattr(setup, "engine", None), "check_local", None)
-    if status["ready"] and (not force or not check):
+    engine = getattr(setup, "engine", None)
+    check = getattr(engine, "check_local", None)
+    ensure = getattr(engine, "ensure_local", None)
+    if status["ready"] and (not force or not (check or ensure)):
+        if job.state.get("blocker") == "connection":
+            job.update(blocker=None, connection_issue=None)
         return True
-    if (
-        check
-        and status.get("action") in {"check_docker", "start_docker"}
-        and check(lambda text: job.log("环境预检", text))
-    ):
-        job.update(blocker=None)
-        return True
+    issue = status.get("message") or CAUSES["connection"]
+    if status.get("action") in {"check_docker", "start_docker"}:
+        def progress(text):
+            job.log("环境预检", text)
+
+        if ensure and getattr(job.current, "started", False):
+            issue = ensure(progress, check_cancel=job.check)
+            job.check()
+        elif check and check(progress):
+            issue = ""
+        if not issue:
+            job.update(blocker=None, connection_issue=None)
+            return True
     if required:
-        job.log(
-            "等待准备", "未确认本机实验服务可用，原有进度已保存。", blocker="connection"
-        )
+        job.log("等待准备", issue, blocker="connection", connection_issue=issue)
     return False

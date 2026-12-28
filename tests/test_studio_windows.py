@@ -47,6 +47,60 @@ def _simulate(monkeypatch, item):
     monkeypatch.setattr(windows, "inventory", lambda: item)
 
 
+@pytest.mark.parametrize("status", ["ready", "windows", "unavailable"])
+def test_running_experiment_starts_only_stopped_desktop(monkeypatch, status):
+    _simulate(monkeypatch, LOCAL)
+    monkeypatch.setattr(actions, "local_endpoint", lambda item: True)
+    start = Mock()
+    monkeypatch.setattr(actions, "start", start)
+    monkeypatch.setattr(windows.time, "sleep", lambda _: None)
+    check = Mock(side_effect=[status, "unavailable", "ready"])
+    monkeypatch.setattr(actions, "check", check)
+    issue = windows.ensure_local(print, check_cancel=lambda: None)
+    assert bool(issue) == (status == "windows")
+    assert start.call_count == (1 if status == "unavailable" else 0)
+    assert check.call_count == (3 if status == "unavailable" else 1)
+    assert windows.probe()["ready"] is (not issue)
+
+
+def test_run_stops_waiting_on_cancel_or_timeout(monkeypatch):
+    from app.approval import HumanReviewCancelled
+    from types import SimpleNamespace
+
+    _simulate(monkeypatch, LOCAL)
+    monkeypatch.setattr(actions, "local_endpoint", lambda item: True)
+    monkeypatch.setattr(actions, "start", Mock())
+    monkeypatch.setattr(actions, "check", Mock(return_value="unavailable"))
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda seconds: setattr(clock, "now", clock.now + seconds)
+    monkeypatch.setattr(windows, "time", clock)
+
+    def cancel():
+        if clock.now:
+            raise HumanReviewCancelled()
+
+    with pytest.raises(HumanReviewCancelled):
+        windows.ensure_local(print, check_cancel=cancel)
+    assert clock.now == 1
+    assert "2 分钟" in windows.ensure_local(print, check_cancel=lambda: None)
+    assert clock.now == 121
+    assert actions.start.call_count == 2
+
+
+def test_no_activation_for_probe_or_changed_endpoint(monkeypatch):
+    _simulate(monkeypatch, LOCAL)
+    monkeypatch.setattr(actions, "local_endpoint", Mock(side_effect=[True, True, False]))
+    monkeypatch.setattr(actions, "start", Mock())
+    monkeypatch.setattr(actions, "check", Mock(return_value="unavailable"))
+    monkeypatch.setattr(windows.time, "sleep", lambda _: None)
+    assert not windows.check_local(print)
+    actions.start.assert_not_called()
+    assert "连接发生变化" in windows.ensure_local(print, check_cancel=lambda: None)
+    assert actions.check.call_count == 2
+    assert actions.start.call_count == 1
+
+
 def test_inventory_never_launches_anything(monkeypatch):
     # Real read-only detection with every process and download forbidden.
     monkeypatch.setattr(windows, "inventory", detect.inventory)

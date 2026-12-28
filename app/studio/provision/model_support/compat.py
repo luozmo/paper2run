@@ -400,10 +400,8 @@ async def _request_job(run, item, prompt):
                     if run.job.state.get("consent"):
                         if run.job.state["consent"] != item.revision:
                             raise ModelError("模型服务已变化，请确认新的服务。")
-                        used = run.job.state.get("model_calls", 0)
-                        if used >= 24:
-                            raise ModelError("本次任务已达到模型调用上限。")
-                        run.job.update(model_calls=used+1)
+                        from ...budget import charge
+                        charge(run.job)
                     run.remote = True
                 async with client.stream(
                     "POST",

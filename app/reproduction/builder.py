@@ -7,11 +7,37 @@ import os
 import re
 import subprocess
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.config import DOCKER_BIN
 from app.reproduction.docker_config import prepare_workspace_docker_config
 from app.reproduction.models import EnvironmentBuildResult
+
+build_watch = ContextVar("build_watch", default=None)
+
+
+def _execute_build(args, *, timeout, check, **options):
+    watch = build_watch.get()
+    if watch is None:
+        return subprocess.run(args, timeout=timeout, check=check, **options)
+    deadline = time.monotonic() + timeout
+    watch()
+    with subprocess.Popen(args, **options) as process:
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                try:
+                    code = process.wait(timeout=min(1, left))
+                    return subprocess.CompletedProcess(args, code)
+                except subprocess.TimeoutExpired:
+                    watch()
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            raise
 
 
 def build_docker_image(
@@ -53,7 +79,7 @@ def build_docker_image(
             log.write(f"# Dockerfile: {dockerfile}\n")
             log.write(f"# Build context: {context}\n\n")
             log.flush()
-            completed = subprocess.run(
+            completed = _execute_build(
                 [
                     executable,
                     "build",

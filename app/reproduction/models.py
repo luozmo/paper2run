@@ -180,7 +180,20 @@ class DatasetPlan(BaseModel):
                 )
         return self
 
-class ExperimentCandidate(BaseModel):
+class ExperimentOutputs(BaseModel):
+    # Keep old single-target plans readable without requiring a score.
+    metric: MetricTarget | None = None
+    metrics: list[MetricTarget] = Field(default_factory=list)
+    expected_outputs: list[str] = Field(default_factory=list)
+
+    @property
+    def targets(self) -> list[MetricTarget]:
+        return ([self.metric] if self.metric else []) + [
+            m for m in self.metrics if m != self.metric
+        ]
+
+
+class ExperimentCandidate(ExperimentOutputs):
     model_config = ConfigDict(extra="forbid", use_enum_values=True)
 
     candidate_id: str = Field(min_length=1)
@@ -189,13 +202,12 @@ class ExperimentCandidate(BaseModel):
     dataset_plan: DatasetPlan | None = None
     model: str | None = None
     configuration: str | None = None
-    metric: MetricTarget
     recommendation_score: float = Field(ge=0.0, le=1.0)
     recommendation_reason: str = Field(min_length=1)
     risks: list[str] = Field(default_factory=list)
 
 
-class ReproductionPlan(BaseModel):
+class ReproductionPlan(ExperimentOutputs):
     model_config = ConfigDict(extra="forbid", use_enum_values=True)
 
     schema_version: Literal["1.0"] = "1.0"
@@ -207,7 +219,6 @@ class ReproductionPlan(BaseModel):
     dataset: str | None = None
     dataset_plan: DatasetPlan | None = None
     selection_reason: str = Field(min_length=1)
-    metric: MetricTarget
     experiment_candidates: list[ExperimentCandidate] = Field(
         default_factory=list
     )

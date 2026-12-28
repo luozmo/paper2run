@@ -99,7 +99,7 @@ def descriptions(plan, notes):
             seen.add(text)
             line[field] = text
         line["location"] = location(
-            [e.model_dump(mode="json") for e in item.metric.evidence]
+            [e.model_dump(mode="json") for m in item.targets for e in m.evidence]
         )
         if not line.get("task"):
             reason = plain(
@@ -112,7 +112,7 @@ def descriptions(plan, notes):
             ):
                 line["task"] = reason
                 seen.add(reason)
-        if re.fullmatch(r"(?i)accuracy|acc|准确率", item.metric.name):
+        if item.metric and re.fullmatch(r"(?i)accuracy|acc|准确率", item.metric.name):
             value = item.metric.paper_value
             if 0 <= value <= 1 and item.metric.unit != "%":
                 value *= 100
@@ -134,8 +134,10 @@ def display(state):
         item = pick(obj, "candidate_id selected_experiment_id tolerance_relative")
         for key in ("experiment_name", "dataset"):
             item[key] = plain(obj.get(key))
-        metric = obj.get("metric") or {}
-        item["metric"] = target(metric)
+        metrics = ([obj["metric"]] if obj.get("metric") else []) + obj.get("metrics", [])
+        item["metrics"] = [target(m) for m in metrics]
+        item["metric"] = item["metrics"][0] if metrics else {}
+        item["expected_outputs"] = [plain(s) for s in obj.get("expected_outputs", [])]
         return item
 
     def target(obj):

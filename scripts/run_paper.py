@@ -359,15 +359,14 @@ def _make_plan_reviewer(
                     "  配置：" + _brief(candidate.configuration, 500)
                 )
             lines.append(
-                f"  指标：{candidate.metric.name} = "
-                f"{candidate.metric.paper_value_text}"
+                "  实验产出 " + "、".join([f"{m.name} = {m.paper_value_text}" for m in candidate.targets] + candidate.expected_outputs)
             )
             paper_evidence = [
                 evidence
-                for evidence in candidate.metric.evidence
+                for metric in candidate.targets for evidence in metric.evidence
                 if evidence.page is not None
             ]
-            evidence_items = paper_evidence or candidate.metric.evidence
+            evidence_items = paper_evidence or [e for m in candidate.targets for e in m.evidence]
             if evidence_items:
                 lines.append("  论文证据：")
                 for evidence in evidence_items[:3]:
@@ -420,7 +419,7 @@ def _make_plan_reviewer(
                         or "未声明"
                     )
                 ),
-                f"  指标：{plan.metric.name} = {plan.metric.paper_value_text}",
+                "  实验产出 " + "、".join([f"{m.name} = {m.paper_value_text}" for m in plan.targets] + plan.expected_outputs),
                 f"  容差：±{plan.tolerance_relative * 100:.1f}%",
                 f"  选择理由：{_brief(plan.selection_reason, 220)}",
                 f"  成功标准：{_brief(plan.success_definition, 280)}",
@@ -543,7 +542,17 @@ def _select_reproduction_candidate(
         "dataset_plan": selected_dataset_plan,
         "selection_reason": candidate.recommendation_reason,
         "metric": candidate.metric,
+        "metrics": candidate.metrics,
+        "expected_outputs": candidate.expected_outputs,
     }
+    if plan.selected_experiment_id != candidate.candidate_id:
+        update["success_definition"] = "核对当前实验的实际产出：" + " · ".join(
+            part for part in (candidate.experiment_name, candidate.dataset,
+                              candidate.model, candidate.configuration,
+                              *(target.name for target in candidate.targets),
+                              *candidate.expected_outputs) if part
+        )
+        update["tolerance_reason"] = "沿用计划的相对容差，仅比较同一实验和相同统计口径的结果。"
     if candidate.risks:
         update["risks"] = list(
             dict.fromkeys([*candidate.risks, *plan.risks])

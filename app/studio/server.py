@@ -336,6 +336,16 @@ class Handler(BaseHTTPRequestHandler):
                     data, media, name = self.server.series.file(job, batch[2], batch[3])
                     return self.send_bytes(data, media, filename=name)
                 return self.respond(self.server.series.detail(job, batch[2]))
+            download = re.fullmatch(r"/api/jobs/([0-9a-f]{16})/export/(report|data)", path)
+            if download:
+                from .result_export import export
+                data, media, name = export(jobs.jobs[download[1]],download[2])
+                return self.send_bytes(data, media, filename=name)
+            artifact = re.fullmatch(r"/api/jobs/([0-9a-f]{16})/results/([0-9a-f]{32})/(\d{1,6})/(\d{1,3})", path)
+            if artifact:
+                from .findings import attachment
+                data, media, name = attachment(jobs.jobs[artifact[1]], artifact[2], int(artifact[3]),int(artifact[4]))
+                return self.send_bytes(data, media, filename=name)
             match = re.fullmatch(r"/api/jobs/([0-9a-f]{16})(?:/files/([\w-]+))?", path)
             if match:
                 job = jobs.jobs[match[1]]

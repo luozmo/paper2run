@@ -135,7 +135,8 @@ def overview(plan: ReproductionPlan, repo: Path | None = None) -> dict:
     scans = {}
     for option in plan.experiment_candidates or [plan]:
         name = option.experiment_name
-        purpose = name + " " + option.metric.name
+        metric_names = " ".join(m.name for m in option.targets)
+        purpose = name + " " + metric_names
         group, question = next(
             (
                 (group, question)
@@ -148,7 +149,7 @@ def overview(plan: ReproductionPlan, repo: Path | None = None) -> dict:
             (
                 text
                 for pattern, text in _METRICS
-                if re.search(pattern, option.metric.name, re.IGNORECASE)
+                if re.search(pattern, metric_names, re.IGNORECASE)
             ),
             "",
         )

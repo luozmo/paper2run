@@ -1,4 +1,5 @@
 import { esc, icon, percent } from "./ui.js";
+import {runMode} from "./queue.js";
 
 function options(j) {
   const p = j.plan;
@@ -8,18 +9,14 @@ function options(j) {
 }
 function describe(j,c){
   const meta=j.experiment_notes?.[c.candidate_id]||{};
-  const metric=c.metric||{};
-  const goal = [
-    metric.name,
-    metric.paper_value_text ?? metric.paper_value,
-    metric.unit,
-  ]
-    .filter((x) => x != null && x !== "")
-    .join(" ");
+  const goal = (c.metrics?.length ? c.metrics : [c.metric || {}])
+    .map(m=>[m.name,m.paper_value_text ?? m.paper_value,m.unit].filter(v=>v!=null && v!=="").join(" "))
+    .filter(Boolean).join("、");
   return {
     group: meta.group || "实验方案",
     question: meta.task || "材料未说明具体任务",
     goal,
+    outputs: c.expected_outputs?.join("、"),
     source:meta.location,
     difference:meta.difference,
     dataset: c.dataset || "计划未指定",
@@ -41,20 +38,21 @@ function item(j, c, checked, count) {
  <label class="experiment-pick"><input type="${j.queue ? "checkbox" : "radio"}" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
   <span><strong>${esc(c.experiment_name)}</strong>
     <span class="study-purpose">${esc(x.question)}${subject ? ` · ${esc(subject)}` : ""}</span>
-    <span class="study-metric">论文目标　${esc(x.goal)}${x.metric ? " · " + esc(x.metric) : ""}</span>
   </span></label>
   <div class="experiment-controls">
     <details class="experiment-more"><summary>实验说明 ${icon("chevron-down")}</summary>
       ${rows([
         ["验证内容", x.question],
+        ["预期产出", x.outputs],
         ["数据", x.dataset],
         ["文件核对", x.data],
         ["选择理由",x.difference],
+        ["论文报告值", x.goal],
         ["指标含义",x.metric],
         ["依据", x.source],
         [
           "结果比较",
-          j.trial
+          !x.goal ? "" : j.trial
             ? "仅验证单轮流程"
             : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
         ],
@@ -106,6 +104,7 @@ export function experimentChoices(j, btn) {
    .join("")}
  <p class="empty" id="no-experiment" hidden>没有匹配的实验，请调整搜索条件。</p></div>
  <div class="experiment-decision">
+ ${j.queue ? runMode(j.queue.rows) : ""}
  <div id="comparison-bar" hidden><span></span><button class="link" type="button" id="compare-now">并排对比 ${icon("arrow-right")}</button><button type="button" id="clear-comparison" class="link">清空</button></div>
  <div class="spread"><div><div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div><small>${esc(effect)}</small></div>
  ${btn("approve", commit, "primary", "check")}</div>
@@ -231,9 +230,10 @@ export function bindExperiments(j) {
     const fields = [
       ["实验", "name"],
       ["验证问题", "question"],
+      ["预期产出","outputs"],
       ["数据", "dataset"],
       ["选择理由", "difference"],
-      ["论文目标", "goal"],
+      ["论文报告值", "goal"],
       ["衡量方式", "metric"],
       ["数据准备", "data"],
     ];

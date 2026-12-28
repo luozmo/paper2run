@@ -35,7 +35,7 @@
 ## 要求
 
 1. 阅读论文全文、PaperReport、仓库检查结果和必要的仓库文件。
-2. 必须列出所有能从论文和仓库中明确识别、且有可执行入口和明确论文指标的候选实验，写入 `experiment_candidates`，不能只输出一个候选。
+2. 列出论文和仓库中可以辨认、具有执行依据的实验。按研究问题和实验条件区分实验。同一实验的多项指标和不同产出放在一起。只有图像、曲线、预测示例、定性对照的实验也应保留。
 3. 候选实验按关键配置区分：数据集、模型、预测长度或任务等配置不同则分别列出；同一配置只更换随机种子时合并为一个候选，不要重复列出。
 4. 每个候选必须填写：
    - `candidate_id`：从 `E1` 开始的唯一编号；
@@ -44,7 +44,8 @@
    - `dataset_plan`：该候选的数据集准备方案；
    - `model`；
    - `configuration`：关键配置摘要，例如预测长度、回看窗口和评估任务；
-   - `metric`：该候选实验在论文中明确报告的数值指标和证据；
+   - `metrics` 填写该实验明确报告的全部数值指标及证据。没有数值时用空数组，旧字段 `metric` 留空；
+   - `expected_outputs` 用简短中文列出实验预期产生的成果，说明需要观察或验证什么。包括图表、文件、现象和定性对照。根据论文确定，不强行指定主指标；
    - `recommendation_score`：0 到 1 的推荐度；
    - `recommendation_reason`：推荐或不推荐的具体原因；
    - `risks`：该候选特有的风险。
@@ -58,7 +59,7 @@
    - `repository`：`source_url`、`filename`、`expected_sha256` 必须为 null，`expected_files` 必须为空。
    - 不得编造 URL、文件名或 SHA256。找不到可直接下载链接时，应使用 `local` 或 `repository`，并把需要人工准备数据或数据来源不明确的情况写入 `risks`。
 7. 候选实验必须按 `recommendation_score` 从高到低排序。推荐度综合考虑复现成本、数据可获得性、依赖和硬件风险、实验代表性、指标明确性以及与仓库入口的匹配度。
-8. 顶层 `experiment_name`、`dataset`、`dataset_plan`、`selection_reason`、`metric` 必须与 `experiment_candidates` 中排名第一的候选一致；`selected_experiment_id` 填该候选的 `candidate_id`。顶层 `success_definition`、`tolerance_relative`、`steps`、`risks` 和 `requires_human_approval` 描述当前推荐实验。
+8. 顶层实验、数据、选择理由、metrics 和 expected_outputs 与第一项候选一致，selected_experiment_id 填其编号。success_definition 说明哪些证据能回答研究问题。只有定性产出时容差填 0.01 并说明不参与判定。
 9. 如果论文中的指标不是标准单位，需要换算为数值并保留原始文本。
 10. 给出合理的相对误差容限和理由。
 11. 计划步骤只描述目标和验收条件，不要写死 Dockerfile、安装命令或运行命令。

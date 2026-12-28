@@ -109,7 +109,7 @@ def review(job: Job, agent, context, text: str, *, draft=None):
         )
         if answer["action"] == "approve":
             if answer.get("experiments"):
-                job.update(queue_selection=answer["experiments"], queue_plan=doc)
+                job.update(queue_selection=answer["experiments"], queue_plan=doc, queue_mode=answer.get("mode","paper"))
             if ids:
                 plan = cli._select_reproduction_candidate(plan, answer["value"])
             save_json(planning / "reproduction_plan.json", plan.model_dump(mode="json"))
@@ -231,9 +231,9 @@ def _load_execution(job, plan, tag):
         ) from exc
     if (
         job.state.get("spec_digest") != hashlib.sha256(raw).hexdigest()
-        or job.state.get("plan") != plan.model_dump(mode="json")
+        or ReproductionPlan.model_validate(job.state.get("plan")) != plan
         or spec.experiment_name != plan.experiment_name
-        or spec.metric_targets != [plan.metric]
+        or spec.metric_targets != plan.targets
         or spec.image_tag != tag
     ):
         raise ValueError(
@@ -542,7 +542,7 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
         plan = review(job, agent, context, text, draft=draft)
         if job.state.get("queue_selection"):
             from . import queueing
-            queue = queueing.new_queue(job.state, job.state["queue_selection"])
+            queue = queueing.new_queue(job.state, job.state["queue_selection"],mode=job.state.get("queue_mode"))
             job.update(queue=queue, queue_selection=None, checkpoint=None)
             return queueing.drive(job, setup, agent, context)
     path = job.workspace / "environment"
@@ -565,7 +565,13 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
                 "保存的环境方案或 Dockerfile 缺失、损坏或位置不符。请恢复原文件。"
             ) from exc
     else:
-        ready = setup is not None and recovery.local_ready(job, setup, required=False)
+        running = bool(job.current and job.current.started)
+        ready = setup is not None and recovery.local_ready(
+            job, setup, required=running, force=running
+        )
+        if running and setup is not None and not ready:
+            job.update(checkpoint="environment")
+            return
         hint = (
             "本机运行环境已就绪。"
             if ready
@@ -582,6 +588,9 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
             == "finish"
         ):
             return
+        if running:
+            from .environments import build_guard
+            build_guard(setup, job.workspace)
         job.log("环境计划", "正在准备实验环境方案")
         env = agent.plan_environment(
             reproduction_plan=plan,
@@ -603,7 +612,7 @@ def _prepare_image(job, agent, context, plan, tag, env, path, setup):
     repo, checkout = repository.verify(
         job, selected=plan.repository_url, expected=context.repository_path
     )
-    if job.state.get("plan") != plan.model_dump(mode="json"):
+    if ReproductionPlan.model_validate(job.state.get("plan")) != plan:
         job.update(blocker="environment")
         raise ValueError("已确认的实验与保存的计划不一致，未启动构建。")
     repository.verify_context(
@@ -674,6 +683,9 @@ def _prepare_image(job, agent, context, plan, tag, env, path, setup):
     if (path / "Dockerfile").read_text(encoding="utf-8") != doc:
         job.update(blocker="environment")
         raise ValueError("构建内容在确认后发生变化，未执行构建。")
+    from .environments import build_guard, check_failure
+    from app.reproduction.builder import build_watch
+    build_guard(setup, job.workspace)
     job.log("环境构建", "正在核对本地基础镜像", build_progress={})
     recovery.preserve_previous(path)
     check = cli.preflight_base_image(
@@ -699,7 +711,18 @@ def _prepare_image(job, agent, context, plan, tag, env, path, setup):
 
     def guarded(folder, image):
         check_files()
-        return session.build(original, folder, image)
+        watch = build_guard(setup, job.workspace)
+        def check_progress():
+            job.check()
+            if watch:
+                watch()
+        token = build_watch.set(check_progress if watch else None)
+        try:
+            result = session.build(original, folder, image)
+            check_failure(result, folder)
+            return result
+        finally:
+            build_watch.reset(token)
 
     repair.build_tool = _checked_build(job, doc, guarded)
     result = repair.run(
@@ -904,7 +927,7 @@ def _execute(
                     },
                 }
             )
-            if usage == "unproven":
+            if usage == "unproven" and len(plan.targets) == 1:
                 from .input_observer import facts
 
                 observed = job.state["execution"]["data_check"].get("observation")
@@ -913,7 +936,7 @@ def _execute(
                     context.repository_path,
                     observed,
                     actual,
-                    plan.metric,
+                    plan.targets[0],
                     output.observations[0] if output.observations else None,
                 )
                 job.update(

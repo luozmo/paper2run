@@ -11,7 +11,7 @@ from pathlib import Path
 from . import actions, storage
 from .detect import Inventory, docker_bin, inventory
 
-__all__ = ["check_local", "docker_bin", "perform", "probe"]
+__all__ = ["check_local", "ensure_local", "docker_bin", "perform", "probe"]
 
 _DOCKER = "https://docs.docker.com/desktop/setup/install/windows-install/"
 _WSL = "https://learn.microsoft.com/zh-cn/windows/wsl/install"
@@ -209,20 +209,52 @@ def probe() -> dict:
 
 
 def check_local(progress: actions.Progress) -> bool:
-    """A user-confirmed experiment can check the existing local engine in place."""
+    """Probe only, without activating Desktop."""
+    return not ensure_local(progress)
+
+
+def ensure_local(progress: actions.Progress, *, check_cancel=None) -> str:
+    """Return an empty message on success. Only an active run supplies check_cancel."""
     global _last
     if not _LOCK.acquire(blocking=False):
-        return False
+        return "本机正在准备运行环境，请稍后继续。"
     try:
         item = inventory()
         if not actions.local_endpoint(item):
-            return False
-        # A previously stopped service may have been started outside Studio.
+            return "无法确认连接的是本机 Docker。请在设置中检查运行环境。"
+        if check_cancel:
+            check_cancel()
         status = actions.check(item, progress)
         _last = (item.context, time.monotonic() + 120, status)
-        return status == "ready"
-    except (actions.StepError, OSError, ValueError, subprocess.SubprocessError):
-        return False
+        if status == "unavailable" and check_cancel:
+            plan = _plan(item)
+            if not item.windows or not item.desktop or plan["action"] != "start_docker":
+                return plan["message"]
+            check_cancel()
+            actions.start(item, progress)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                check_cancel()
+                time.sleep(1)
+                check_cancel()
+                # Desktop can switch contexts during startup. Never follow a remote one.
+                current = inventory()
+                if current.cli != item.cli or not actions.local_endpoint(current):
+                    return "启动期间 Docker 连接发生变化，请在设置中检查本机运行环境。"
+                check_cancel()
+                status = actions.check(current, lambda _: None, timeout=3)
+                _last = (current.context, time.monotonic() + 120, status)
+                if status != "unavailable":
+                    break
+            else:
+                return "等待了 2 分钟，Docker 仍未就绪。请打开 Docker Desktop 查看启动提示。"
+        if status == "windows":
+            return "请将 Docker Desktop 切换到 Linux 容器后继续。"
+        return "" if status == "ready" else "暂时无法连接 Docker，请在设置中检查运行环境。"
+    except actions.StepError as exc:
+        return str(exc) or "无法验证本机 Docker，请检查安装。"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "无法打开或连接 Docker Desktop。请检查它能否正常启动。"
     finally:
         _LOCK.release()
 

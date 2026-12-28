@@ -4,7 +4,7 @@ import { settings, permission } from "./settings.js";
 import { bindModel } from "./models.js";
 import { bindReport, bindRepos } from "./reading.js";
 import { bindExperiments, chosen } from "./experiments.js";
-import { rememberSelection } from "./queue.js";
+import { rememberSelection, updateSelection } from "./queue.js";
 import { jobPage } from "./task.js";
 import { live, seriesPage, prepareSeries, plotSeries } from "./series.js";
 
@@ -111,9 +111,17 @@ async function route(refresh = false) {
           ? await api("setup")
           : null;
         if (token !== epoch) return;
+        const expanded = refresh && new Set(Array.from(
+          page.querySelectorAll("details[data-expand][open]"), el => el.dataset.expand
+        ));
         page.innerHTML = jobPage(j, capabilities);
+        if (expanded?.size) {
+          for (const el of page.querySelectorAll("details[data-expand]"))
+            el.open = expanded.has(el.dataset.expand);
+        }
         bindRepos();
         bindExperiments(j);
+        updateSelection();
         void bindReport(j);
         document.title = j.title + " · Paper2Run";
       }
@@ -239,6 +247,7 @@ async function decide(action, value = "", experiments) {
     run_id: current.run_id,
     prompt: current.prompt?.id,
     experiments,
+    mode: document.querySelector("#run-mode")?.value,
     action,
     value,
   });
@@ -294,13 +303,15 @@ document.addEventListener("click", (e) => {
     const ids = all ? job.queue.rows.filter(x => x.status !== "done").map(x => x.id)
       : el.dataset.id ? [el.dataset.id]
       : Array.from(document.querySelectorAll("[name=queue-pick]:checked"), x => x.value);
-    const op = all ? "start" : action.slice(6);
+    const op = all || action === "queue-one" || action === "queue-complete" ? "start" : action.slice(6);
     if (["start", "restart"].includes(op) && !ids.length) return notify("请先选择未完成的实验。");
     if (job.prompt?.actions?.includes("approve")) return perform(() => decide("approve", ids[0], ids));
     return perform(async () => {
-      const service_revision = document.querySelector(".queue")?.dataset.service;
-      await api("jobs/" + job.id + "/queue", {action:op, ids, version:job.version, service_revision});
+      const service_revision = op === "remove" ? undefined : document.querySelector(".queue")?.dataset.service;
+      const mode = action === "queue-complete" ? "paper" : document.querySelector("#run-mode")?.value;
+      await api("jobs/" + job.id + "/queue", {action:op, ids, mode, version:job.version, service_revision});
       await route();
+      if (op === "remove") notify("已移出本轮，已有实验进度保留。");
     });
   }
   if (action === "close") return modal.close();
@@ -453,6 +464,7 @@ modal.addEventListener("submit", (e) => {
 });
 file.addEventListener("change", () => upload(file.files[0], file.dataset.kind));
 document.addEventListener("change", (e) => {
+  if (e.target.name === "queue-pick") updateSelection();
   if (e.target.id === "batch-choice") location.hash = e.target.value;
   if (e.target.closest("#storage-form")) {
     const form = $("#storage-form");

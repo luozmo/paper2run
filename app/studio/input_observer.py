@@ -231,11 +231,13 @@ def runner_metric(target, result):
     if reading or not result.stdout_path:
         return reading
     # A single test score is not the paper's aggregate.
-    if not re.search(r"准确率|正确率|\bacc(?:uracy)?\b", target.name, re.I):
+    f1 = re.search(r"(?i)f[ _-]?1(?!\d)", target.name)
+    if not f1 and not re.search(r"准确率|正确率|\bacc(?:uracy)?\b", target.name, re.I):
         return None
+    label = r"f[ _-]?1" if f1 else r"acc(?:uracy)?"
     text = Path(result.stdout_path).read_text(encoding="utf-8", errors="replace")
     matches = list(re.finditer(
-        r"(?i)\btest[ \t_-]+acc(?:uracy)?\s*[:=]\s*(\d+(?:\.\d+)?)([ \t]*%)?(?![\w.%])",
+        rf"(?i)\btest[ \t_-]+{label}\s*[:=]\s*(\d+(?:\.\d+)?)([ \t]*%)?(?![\w.%])",
         text,
     ))
     if len(matches) != 1:
@@ -245,11 +247,14 @@ def runner_metric(target, result):
     if not match[2]:
         if value > 1:
             return None
-        value = round(value * 100, 10)
+        if not f1 or target.unit == "%":
+            value = round(value * 100, 10)
+    elif f1 and target.unit != "%":
+        return None
     if value > 100:
         return None
     return MetricObservation(
-        name="单次测试准确率", value=value, unit="%", raw_text=match[0],
+        name="单次测试 F1" if f1 else "单次测试准确率", value=value, unit=target.unit if f1 else "%", raw_text=match[0],
         source=Evidence(kind="run_log", locator=result.stdout_path, quote=match[0]),
     )
 

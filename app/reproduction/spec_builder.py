@@ -89,7 +89,7 @@ class DefaultExperimentSpecBuilder:
             experiment_command=candidates[0] if len(candidates) == 1 else None,
             warnings=warnings,
             timeout_seconds=1800,
-            metric_targets=[reproduction_plan.metric],
+            metric_targets=reproduction_plan.targets,
             mounts=[
                 MountSpec(
                     host_path=str(repository_path.resolve()),

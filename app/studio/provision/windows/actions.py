@@ -467,7 +467,7 @@ def local_endpoint(item: Inventory) -> bool:
     return inspect()
 
 
-def check(item: Inventory, progress: Progress) -> str:
+def check(item: Inventory, progress: Progress, *, timeout: float = 20) -> str:
     if not item.cli:
         raise StepError("未找到 Docker 客户端，无法检查连接。")
 
@@ -481,7 +481,7 @@ def check(item: Inventory, progress: Progress) -> str:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 shell=False,
-                timeout=20,
+                timeout=timeout,
                 creationflags=_NO_WINDOW,
             )
         except subprocess.TimeoutExpired:

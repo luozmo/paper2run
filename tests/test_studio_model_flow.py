@@ -129,7 +129,7 @@ def endpoint(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["responses", "chat"])
-def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode):
+def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode, monkeypatch):
     base, calls, _ = endpoint
     with pymupdf.open() as pdf:
         page = pdf.new_page()
@@ -195,6 +195,11 @@ def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode):
             for path, _ in calls
         )
         assert "isolated-fake-credential" not in json.dumps(state)
+        # Exercise environment planning, without actually starting Docker.
+        from app.studio import recovery, environments
+        monkeypatch.setattr(environments, "inspect_space", lambda *args, **kwargs: None)
+        readiness = iter([True, False])
+        monkeypatch.setattr(recovery, "local_ready", lambda *a, **kw: next(readiness))
         session.press("approve", "B")
         assert session.state("finished")["plan"]["experiment_name"] == "B score"
         assert session.state("finished")["checkpoint"] == "build"
@@ -252,5 +257,7 @@ def test_bad_plan_retries_only_planning(tmp_path, endpoint):
         assert session.state("waiting")["checkpoint"] == "review"
         assert len(calls) == 3
         session.press("approve", "A")
-        assert session.state("finished")["checkpoint"] == "build"
-        assert len(calls) == 4
+        stopped = session.state("finished")
+        assert stopped["checkpoint"] == "environment"
+        assert stopped["blocker"] == "connection"
+        assert len(calls) == 3
