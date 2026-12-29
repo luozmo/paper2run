@@ -5,7 +5,7 @@
 ## 输入与步骤
 
 1. 在 `feat/agent-execution` 分支记录 `git rev-parse --short HEAD`。用 Python 3.10 以上虚拟环境执行 `python -m pip install -e ".[dev]"`，再执行 `python -X utf8 -m app.studio --port 8779`。打开[工作台](http://127.0.0.1:8779/)，连接自己的模型服务，检查 Docker Linux 容器环境。
-2. 新建任务，上传 [Simplifying Graph Convolutional Networks](https://arxiv.org/pdf/1902.07153)，选择 [Tiiiger/SGC](https://github.com/Tiiiger/SGC/tree/2c7a2727e82e462d8ef9d6e57f0b08888e16488f)，生成计划。原 PDF 共 14 页，SHA-256 为 `1151ecd729ecbc9fe51e09d0a5ece2ae2f326bb03cd64f6a2158ec43c083af2e`。记录实际 PDF 和仓库版本的差异。
+2. 在工作台「使用示例论文」中点击第一篇 [Simplifying Graph Convolutional Networks](https://arxiv.org/pdf/1902.07153v2)，选择 [Tiiiger/SGC](https://github.com/Tiiiger/SGC/tree/2c7a2727e82e462d8ef9d6e57f0b08888e16488f)，生成计划。首次使用会联网下载论文和所选仓库。也可以手动上传同一 PDF。原 PDF 共 14 页，SHA-256 为 `1151ecd729ecbc9fe51e09d0a5ece2ae2f326bb03cd64f6a2158ec43c083af2e`。记录实际 PDF 和仓库版本的差异。
 3. 按数据集、模型和任务选一项，选择「先运行一次」。原计划有 76 项，表中编号仅用于对应[单次记录](sgc-live-cases.csv)。每次生成的名称、编号和数量可能不同。缺项请记在计划阶段。不要把下表数值或预先写好的启动步骤提供给 Agent。
 4. 先在新任务独立试一项，再在同一任务换一项，分别记录是否复用了环境、数据和历史尝试。检查实际执行的模型、数据划分、逐次记录与附件。只有目标实验产出了对应测量，才记为跑通。分数吻合程度、论文重复次数和复现条件另行核对。
 

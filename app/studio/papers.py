@@ -30,7 +30,7 @@ from app.repo_inspection import RepositoryInspector
 from scripts import run_paper
 
 from . import experiments, reading
-from .evaluation.cases import CASES, ROOT
+from .evaluation.cases import CASES, ROOT, SAMPLES
 from .evaluation.materials import sha256
 from .jobs import Job, save_json
 from .sources import archive_source, fetch, materialize
@@ -281,7 +281,7 @@ def analyze(job: Job, content: bytes, *, dsh=False, evaluation=ROOT, restore=Non
     search_done = False
     pinned = {
         c.repo_url.lower(): c
-        for c in CASES
+        for c in SAMPLES
         if not dsh
         and (c.archive(evaluation).is_file() or c.id == job.state.get("sample"))
     }
@@ -442,7 +442,7 @@ def resume(job, root, setup):
     state = job.snapshot()
     phase = state["checkpoint"]
     if phase == "example":
-        return example(job, next(c for c in CASES if c.id == state["sample"]), root)
+        return example(job, next(c for c in SAMPLES if c.id == state["sample"]), root)
     pdf = job.directory / "paper.pdf"
     if phase == "paper":
         return analyze(

@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from app.config import ARTIFACTS_DIR
 
 from . import papers, recovery, team
-from .evaluation.cases import CASES
+from .evaluation.cases import SAMPLES
 from .jobs import Conflict, Jobs, public
 from .provision.manager import Setup
 from .provision.model_support import compat, service
@@ -296,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                                     self.server.evaluation
                                 ).is_file(),
                             }
-                            for c in CASES
+                            for c in SAMPLES
                         ],
                     }
                 )
@@ -499,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
             key = path.rsplit("/", 1)[1]
             if not re.fullmatch("[a-z0-9_-]+", key):
                 raise KeyError()
-            case = next((c for c in CASES if c.id == key), None)
+            case = next((c for c in SAMPLES if c.id == key), None)
             if not case:
                 raise KeyError()
             root = self.server.evaluation

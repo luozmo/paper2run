@@ -16,7 +16,7 @@ STAGES = {
 
 
 @dataclass(frozen=True)
-class Case:
+class Sample:
     id: str
     title: str
     arxiv: str
@@ -25,10 +25,6 @@ class Case:
     commit: str
     source_page: int | None
     experiment: str
-    dataset: str
-    metric: str
-    target: float
-    locator: str
 
     @property
     def paper_url(self) -> str:
@@ -43,6 +39,14 @@ class Case:
 
     def archive(self, root: Path) -> Path:
         return root / "sources" / f"{self.id}-{self.commit}.zip"
+
+
+@dataclass(frozen=True)
+class Case(Sample):
+    dataset: str
+    metric: str
+    target: float
+    locator: str
 
 
 CASES = (
@@ -102,4 +106,19 @@ CASES = (
         6.71,
         "第 6 页表 3 · ResNet-50 / Top-5 错误率，按百分制",
     ),
+)
+
+# The workbench can offer papers without prescribing a benchmark or metric.
+SAMPLES = (
+    Sample(
+        "sgc",
+        "Simplifying Graph Convolutional Networks",
+        "1902.07153v2",
+        "1151ecd729ecbc9fe51e09d0a5ece2ae2f326bb03cd64f6a2158ec43c083af2e",
+        "Tiiiger/SGC",
+        "2c7a2727e82e462d8ef9d6e57f0b08888e16488f",
+        2,
+        "SGC · 节点分类与文档分类",
+    ),
+    *CASES,
 )
