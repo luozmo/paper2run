@@ -35,10 +35,124 @@ export function updateSelection() {
 
 export function rememberSelection(id) {
   const ids = Array.from(document.querySelectorAll("[name=queue-pick]:checked"), el => el.value);
-  returningSelection = {id, ids: new Set(ids)};
+  returningSelection = {
+    id, ids: new Set(ids),
+    mode: document.querySelector("#run-mode")?.value,
+    minutes: document.querySelector("#experiment-minutes")?.value,
+  };
+}
+
+export function restoreSelection(id) {
+  if (returningSelection?.id !== id || !document.querySelector(".queue-execution")) return;
+  const {mode, minutes, ids} = returningSelection;
+  returningSelection = null;
+  for (const el of document.querySelectorAll("[name=queue-pick]")) el.checked = ids.has(el.value);
+  const run = document.querySelector("#run-mode"), time = document.querySelector("#experiment-minutes");
+  if (run && mode) run.value = mode;
+  if (time && minutes) time.value = minutes;
 }
 function score(value, unit) {
   return value == null ? "暂无" : esc(Number(value.toFixed(6)) + (unit || ""));
+}
+
+function resultDetails(j, r, c, canRestart) {
+  const p = r.policy, target = c.metric, unit = r.runs[0]?.unit;
+  if (r.measurements || r.runs.some(run=>run.files?.length || run.measurements?.length)) {
+    const measures = r.measurements || [];
+    const shown = new Set();
+    const measure = (m,i) => {
+      if (!m || shown.has(i)) return "";
+      shown.add(i);
+      const label = p.internal || r.runs.length === 1 ? "实测值" :
+        ({mean:"平均值",median:"中位数",min:"最小值",max:"最大值"}[p.aggregate] || "汇总");
+      return `<div class="finding"><strong>${r.quick?"论文对照项 · ":""}${esc(m.name)}</strong>${m.derived?"<small>由实验输出整理</small>":""}<dl>
+        ${m.value != null ? `<dt>${label}</dt><dd>${score(m.value,m.unit)}</dd>` : ""}
+        ${m.spread != null ? `<dt>标准差</dt><dd>${score(m.spread,m.unit)}</dd>` : ""}
+        ${m.reference != null ? `<dt>论文报告值</dt><dd>${score(m.reference,m.unit)}</dd>` : ""}
+      </dl></div>`;
+    };
+    const placed = new Set();
+    function output(i,n) {
+      const file = r.runs[i]?.files?.[n], key = i+"-"+n;
+      if (!file || placed.has(key)) return "";
+      placed.add(key);
+      const url = `/api/jobs/${encodeURIComponent(j.id)}/results/${encodeURIComponent(r.batch)}/${i}/${n}`;
+      const image = file.kind.startsWith("image/");
+      return `<a class="result-output" href="${url}" ${image?'target="_blank" rel="noopener"':"download"}>
+        ${image ? `<img src="${url}" loading="lazy" alt="${esc(file.name)}">` : ""}
+        <span>第 ${i+1} 次 · ${esc(file.name)}</span></a>`;
+    }
+    const findings = (r.sections || []).map(section=>`<section class="finding">
+      <h3>${esc(section.title)}</h3><p>${esc(section.body)}</p>
+      ${section.metrics.map(i=>measure(measures[i],i)).join("")}<div class="result-files">${(section.figures||[]).map(([i,n])=>output(i,n)).join("")}</div></section>`).join("");
+    const files = r.runs.flatMap((run,i)=>(run.files || []).map((file,n)=>output(i,n))).join("");
+    const missing = (c.metrics || []).filter(t=>!measures.some(m=>m.name===t.name));
+    const mismatched = (c.metrics || []).filter(t=>measures.some(m=>m.name===t.name && m.unit!==(t.unit||"")));
+    return `<div class="queue-results">
+      ${findings ? '<small>AI 解读</small>'+findings : ""}
+      ${measures.map(measure).join("")}
+      ${mismatched.length ? `<p>实测与论文使用的单位不同，以下项目未计算差值：${esc(mismatched.map(t=>t.name).join("、"))}</p>` : ""}
+      ${missing.length && r.status === "done" ? `<p>未取得的论文指标：${esc(missing.map(t=>t.name).join("、"))}</p>` : ""}
+      ${files ? '<h3>实验产出</h3><div class="result-files">'+files+'</div>' : ""}
+      ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
+      <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}">
+        <summary>每次运行记录 ${icon("chevron-down")}</summary>
+        ${r.runs.map((run,i)=>`<p>第 ${i+1} 次${r.mixed && run.method?" · 方案 "+esc(run.method):""}${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
+          ${(run.measurements || measures.map(m=>({...m,value:m.values[i]}))).map(m=>`<div class="spread"><span>${esc(m.name)}</span><span>${score(m.value,m.unit)}</span></div>`).join("")}`).join("")}
+      </details>
+      ${canRestart ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
+    </div>`;
+  }
+  const reference = target?.paper_value_text ?? target?.paper_value;
+  const aggregate = p.internal ? "脚本报告" : p.aggregate === "mean" ? "本次平均值" : "本次实测";
+  return `<div class="queue-results">
+    ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
+    ${target?.name ? `<p class="muted">${esc(target.name)}</p>` : ""}
+    <dl>
+      ${r.summary?.value != null ? `<dt>${aggregate}</dt><dd>${score(r.summary.value,unit)}</dd>` : ""}
+      ${reference != null ? `<dt>论文报告值</dt><dd>${esc(reference)}${!String(reference).endsWith(target.unit) ? esc(target.unit || "") : ""}</dd>` : ""}
+      ${r.summary?.spread != null ? `<dt>标准差</dt><dd>${score(r.summary.spread,unit)}</dd>` : ""}
+    </dl>
+    <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}"><summary>每次运行记录 ${icon("chevron-down")}</summary>
+    ${r.runs.some(x=>x.seed!=null) && !p.seeds?.length ? "<small>本次使用 Paper2Run 选取的随机种子。</small>" : ""}
+    ${r.runs.map((run,i)=>`<div class="spread"><span>${p.internal?"脚本报告": "第 "+(i+1)+" 次"}${run.seed!=null?" · 种子 "+esc(run.seed):""}</span><span>${score(run.value,run.unit)}</span></div>`).join("")}
+    </details>
+    ${canRestart ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
+  </div>`;
+}
+
+export function hasResults(q) {
+  return q.rows.some(r => r.runs.length) || q.history.some(r => r.runs.length);
+}
+
+export function experimentResults(j) {
+  const {rows, history} = j.queue;
+  const current = rows.filter(r => r.runs.length);
+  const previous = history.filter(r => r.runs.length);
+  const items = new Set([...current, ...previous].map(r => r.id));
+  function entry(r, index) {
+    const c = j.plan.experiment_candidates.find(c => c.candidate_id === r.id) || j.plan;
+    const label = r.status === "done" ? (r.quick ? "已运行一次" : "已完成") : "部分结果";
+    return `<details class="queue-item queue-complete" data-expand="report-${esc(r.batch || r.id)}" ${index === 0 ? "open" : ""}>
+      <summary class="queue-line"><strong>${esc(c.experiment_name)}</strong>
+        <span class="queue-status">${label}</span>
+        <span class="queue-view">${r.runs.length} 次记录 ${icon("chevron-down")}</span>
+      </summary>
+      ${resultDetails(j, r, c, false)}
+    </details>`;
+  }
+  return `<section class="queue results-page">
+    <div class="spread"><h2>复现结果</h2><span>${items.size} 项实验有结果</span></div>
+    ${downloads(j)}
+    ${current.map(entry).join("")}
+    ${previous.length ? '<h3>历史运行记录</h3>' + previous.map((r,i) => entry(r,i+current.length)).join("") : ""}
+  </section>`;
+}
+
+function downloads(j) {
+  return `<div class="result-downloads">
+    <a href="/api/jobs/${esc(j.id)}/export/report" class="link" download>${icon("download")}完整复现报告（Word）</a>
+    <a href="/api/jobs/${esc(j.id)}/export/data" class="link" download>${icon("download")}复现实验数据（ZIP）</a></div>`;
 }
 
 export function experimentQueue(j, connection) {
@@ -49,8 +163,6 @@ export function experimentQueue(j, connection) {
   const needSetup = !running && !connection && rows.some(r => r.status !== "done" || r.quick);
   const allBlocked = needSetup;
   const settings = `href="#/settings/${esc(j.id)}/experiments" data-model-link`;
-  const selection = returningSelection?.id === j.id ? returningSelection.ids : null;
-  returningSelection = null;
   const count = rows.length - left.length;
   const current = running && q.order.includes(q.current) ? rows.find(r => r.id === q.current) : null;
   const preparing = running && j.stage === "环境预检";
@@ -58,69 +170,7 @@ export function experimentQueue(j, connection) {
     q.environment_blocked ? "环境准备已暂停" : q.storage_blocked ? "实验数据未能保存" : q.phase === "paused" ? "队列已暂停" : "全部实验";
 
   function results(r, c, history) {
-    const p = r.policy, target = c.metric, unit = r.runs[0]?.unit;
-    if (r.measurements || r.runs.some(run=>run.files?.length || run.measurements?.length)) {
-      const measures = r.measurements || [];
-      const shown = new Set();
-      const measure = (m,i) => {
-        if (!m || shown.has(i)) return "";
-        shown.add(i);
-        const label = p.internal || r.runs.length === 1 ? "实测值" :
-          ({mean:"平均值",median:"中位数",min:"最小值",max:"最大值"}[p.aggregate] || "汇总");
-        return `<div class="finding"><strong>${r.quick?"论文对照项 · ":""}${esc(m.name)}</strong>${m.derived?"<small>由实验输出整理</small>":""}<dl>
-          ${m.value != null ? `<dt>${label}</dt><dd>${score(m.value,m.unit)}</dd>` : ""}
-          ${m.spread != null ? `<dt>标准差</dt><dd>${score(m.spread,m.unit)}</dd>` : ""}
-          ${m.reference != null ? `<dt>论文报告值</dt><dd>${score(m.reference,m.unit)}</dd>` : ""}
-        </dl></div>`;
-      };
-      const placed = new Set();
-      function output(i,n) {
-        const file = r.runs[i]?.files?.[n], key = i+"-"+n;
-        if (!file || placed.has(key)) return "";
-        placed.add(key);
-        const url = `/api/jobs/${encodeURIComponent(j.id)}/results/${encodeURIComponent(r.batch)}/${i}/${n}`;
-        const image = file.kind.startsWith("image/");
-        return `<a class="result-output" href="${url}" ${image?'target="_blank" rel="noopener"':"download"}>
-          ${image ? `<img src="${url}" loading="lazy" alt="${esc(file.name)}">` : ""}
-          <span>第 ${i+1} 次 · ${esc(file.name)}</span></a>`;
-      }
-      const findings = (r.sections || []).map(section=>`<section class="finding">
-        <h3>${esc(section.title)}</h3><p>${esc(section.body)}</p>
-        ${section.metrics.map(i=>measure(measures[i],i)).join("")}<div class="result-files">${(section.figures||[]).map(([i,n])=>output(i,n)).join("")}</div></section>`).join("");
-      const files = r.runs.flatMap((run,i)=>(run.files || []).map((file,n)=>output(i,n))).join("");
-      const missing = (c.metrics || []).filter(t=>!measures.some(m=>m.name===t.name));
-      const mismatched = (c.metrics || []).filter(t=>measures.some(m=>m.name===t.name && m.unit!==(t.unit||"")));
-      return `<div class="queue-results">
-        ${findings ? '<small>AI 解读</small>'+findings : ""}
-        ${measures.map(measure).join("")}
-        ${mismatched.length ? `<p>实测与论文使用的单位不同，以下项目未计算差值：${esc(mismatched.map(t=>t.name).join("、"))}</p>` : ""}
-        ${missing.length && r.status === "done" ? `<p>未取得的论文指标：${esc(missing.map(t=>t.name).join("、"))}</p>` : ""}
-        ${files ? '<h3>实验产出</h3><div class="result-files">'+files+'</div>' : ""}
-        ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
-        <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}">
-          <summary>每次运行记录 ${icon("chevron-down")}</summary>
-          ${r.runs.map((run,i)=>`<p>第 ${i+1} 次${r.mixed && run.method?" · 方案 "+esc(run.method):""}${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
-            ${(run.measurements || measures.map(m=>({...m,value:m.values[i]}))).map(m=>`<div class="spread"><span>${esc(m.name)}</span><span>${score(m.value,m.unit)}</span></div>`).join("")}`).join("")}
-        </details>
-        ${!history && !running ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
-      </div>`;
-    }
-    const reference = target?.paper_value_text ?? target?.paper_value;
-    const aggregate = p.internal ? "脚本报告" : p.aggregate === "mean" ? "本次平均值" : "本次实测";
-    return `<div class="queue-results">
-      ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
-      ${target?.name ? `<p class="muted">${esc(target.name)}</p>` : ""}
-      <dl>
-        ${r.summary?.value != null ? `<dt>${aggregate}</dt><dd>${score(r.summary.value,unit)}</dd>` : ""}
-        ${reference != null ? `<dt>论文报告值</dt><dd>${esc(reference)}${!String(reference).endsWith(target.unit) ? esc(target.unit || "") : ""}</dd>` : ""}
-        ${r.summary?.spread != null ? `<dt>标准差</dt><dd>${score(r.summary.spread,unit)}</dd>` : ""}
-      </dl>
-      <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}"><summary>每次运行记录 ${icon("chevron-down")}</summary>
-      ${r.runs.some(x=>x.seed!=null) && !p.seeds?.length ? "<small>本次使用 Paper2Run 选取的随机种子。</small>" : ""}
-      ${r.runs.map((run,i)=>`<div class="spread"><span>${p.internal?"脚本报告": "第 "+(i+1)+" 次"}${run.seed!=null?" · 种子 "+esc(run.seed):""}</span><span>${score(run.value,run.unit)}</span></div>`).join("")}
-      </details>
-      ${!history && !running ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
-    </div>`;
+    return resultDetails(j, r, c, !history && !running);
   }
   function render(r, history = false) {
     const c = candidate(r.id), p = r.policy;
@@ -133,7 +183,6 @@ export function experimentQueue(j, connection) {
     const state = preparing && current === r ? "准备中" : excluded ? "本次未选择" : previousSetup && connection ? "待运行" :
       inactive ? (!history && running && q.order.includes(r.id) ? "排队中" : "已暂停") : labels[r.status];
     const chosen = !history && !running && r.status !== "done";
-    const checked = selection?.has(r.id);
     const waiting = needSetup && !history;
     const progress = !p.internal && p.known && p.count > 1 && (r.runs.length || active)
       ? `<small>${r.runs.length} / ${p.count} 次</small>` : "";
@@ -149,7 +198,7 @@ export function experimentQueue(j, connection) {
     const action = r.status === "paused" || r.status === "saved" || inactive ? "继续运行" : r.status === "failed" && !previousSetup ? "重试" : "开始运行";
     return `<div class="queue-item">
       <div class="queue-line">
-      <label>${chosen ? `<input type="checkbox" name="queue-pick" value="${esc(r.id)}" ${checked?"checked":""}>` : ""}
+      <label>${chosen ? `<input type="checkbox" name="queue-pick" value="${esc(r.id)}">` : ""}
       <span><strong>${name}</strong>${step ? `<small>${step}</small>` : ""}</span></label>
       ${status}
       ${chosen && !waiting ? `<button class="link queue-one" data-click="queue-one" data-id="${esc(r.id)}" aria-label="${action} · ${name}">${icon("play")}${action}</button>` : ""}
@@ -177,12 +226,10 @@ export function experimentQueue(j, connection) {
   }
   const queueList = running ? orderList(pending,"本轮运行",false)+orderList(held,"已暂停，本轮不运行",false)
     : q.phase === "paused" ? orderList(pending,"继续后将依次运行",true) : "";
-  const exports = rows.some(r=>r.runs.length) ? `<div class="result-downloads">
-    <a href="/api/jobs/${esc(j.id)}/export/report" class="link" download>${icon("download")}完整复现报告（Word）</a>
-    <a href="/api/jobs/${esc(j.id)}/export/data" class="link" download>${icon("download")}复现实验数据（ZIP）</a></div>` : "";
-  return `<section class="queue" data-service="${esc(connection?.revision || "")}">
+  return `<section class="queue queue-execution" data-service="${esc(connection?.revision || "")}">
     <div class="spread"><h2>${title}</h2><span>已完成 ${count} / ${rows.length} 项</span></div>
-    ${exports}${queueList}
+    ${hasResults(q) ? `<a class="link results-link" href="#/job/${esc(j.id)}/results">查看复现结果与下载 ${icon("arrow-right")}</a>` : ""}
+    ${queueList}
     ${running ? `<p class="muted">每项实验时限 · ${duration(q.experiment_minutes ?? 60)}</p>`
       : left.length || rows.some(r => r.quick) ? runMode(rows, q.experiment_minutes) : ""}
     ${j.error || q.issue ? `<p class="queue-warning" role="alert">${esc(q.storage_blocked ? q.issue : j.error || q.issue)}</p>`:""}

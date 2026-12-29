@@ -81,6 +81,9 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(str(client.base_url) + "#/job/" + key)
+        results_link = page.locator('.pipeline a[href$="/results"]')
+        run_link = page.locator('.pipeline a[href$="/run"]')
+        results_page = page.locator(".results-page")
         boxes = page.locator('[name="candidate"]')
         boxes.first.wait_for()
         assert boxes.count() == 2
@@ -137,6 +140,16 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
                 assert "第 1 项，共" not in page.locator(".queue").inner_text()
                 assert page.locator(".queue-order li").count()==2
                 version=session.job.snapshot()["version"]
+                results_link.click()
+                results_page.wait_for()
+                assert results_page.locator(".queue-item").count() == 1
+                assert "部分结果" in results_page.inner_text()
+                assert not results_page.locator("[data-click]").count()
+                page.reload()
+                results_page.wait_for()
+                run_link.click()
+                page.locator("[data-click=queue-pause]").wait_for()
+                assert session.job.snapshot()["version"] == version
                 assert client.post(f"/api/jobs/{key}/queue",json=dict(action="remove",ids=["E1"],version=version)).status_code==409
                 page.locator("[data-click=queue-pause]").click()
                 assert session.job.snapshot()["queue"]["pause"]
@@ -153,6 +166,9 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             assert "1 / 2 次" in page.locator(".queue-item").first.inner_text()
             assert session.job.snapshot()["queue"]["order"]==["E2"]
             page.locator("[data-click=queue-resume]").click()
+            results_page.wait_for()
+            assert results_page.locator(".queue-item").count() == 2
+            run_link.click()
             page.get_by_text("已完成 1 / 2 项").wait_for()
             assert ran==["E1","E2"]
             saved=session.job.snapshot()["queue"]["rows"]["E1"]
@@ -181,6 +197,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert start.is_disabled()
         assert limit.input_value() == "10"
         assert remove.count()==2
+        assert results_link.count() == 0
         assert not page.locator("[name=queue-pick]:checked").count()
         if scenario in ("remove","empty"):
             with page.expect_request("**/queue") as removed:
@@ -214,12 +231,26 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert single.value.post_data_json["experiment_minutes"] == 120
         if scenario!="remove":
             assert single.value.post_data_json["ids"] == ["E2"]
+        if scenario in ("remove", "empty"):
+            results_page.wait_for()
+            assert results_page.locator(".queue-item").count() == 1
+            run_link.click()
         page.get_by_text("已完成 1 / 2 项").wait_for()
         assert ran == ["E2"]
         page.reload()
         start.wait_for()
         assert start.is_disabled()
         assert limit.input_value() == "120"
+        picks.first.check()
+        limit.select_option("30")
+        results_link.click()
+        results_page.wait_for()
+        assert results_page.locator(".queue-item").count() == 1
+        page.go_back()
+        start.wait_for()
+        assert picks.first.is_checked() and limit.input_value() == "30"
+        assert ran == ["E2"]
+        picks.first.uncheck()
         if scenario in ("single","switch"):
             assert remove.count()==1 and remove.first.get_attribute("data-id")=="E1"
             assert not page.locator("[name=queue-pick]:checked").count()
@@ -228,6 +259,8 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             assert not remove.count()
             picks.first.check()
             start.click()
+        results_page.wait_for()
+        run_link.click()
         page.get_by_text("已完成 2 / 2 项").wait_for()
         assert ran == ["E2", "E1"]
         row = page.locator(".queue-item").first
@@ -238,6 +271,10 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert "实验条件需要核实" not in row.inner_text()
         assert "未取得的论文指标" not in row.inner_text()
         assert "实测值" in row.inner_text()
+        page.locator(".results-link").click()
+        results_page.wait_for()
+        assert results_page.locator(".queue-item").count() == 2
+        assert "76.54%" in row.inner_text()
         assert page.locator(".result-downloads a").count()==2
         import zipfile
         from docx import Document

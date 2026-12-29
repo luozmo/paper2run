@@ -4,7 +4,7 @@ import { settings, permission } from "./settings.js";
 import { bindModel } from "./models.js";
 import { bindReport, bindRepos } from "./reading.js";
 import { bindExperiments, chosen } from "./experiments.js";
-import { rememberSelection, updateSelection } from "./queue.js";
+import { rememberSelection, restoreSelection, updateSelection } from "./queue.js";
 import { jobPage } from "./task.js";
 
 let data,
@@ -65,16 +65,17 @@ async function route(refresh = false) {
           ? await api("setup")
           : null;
         if (token !== epoch) return;
-        const expanded = refresh && new Set(Array.from(
-          page.querySelectorAll("details[data-expand][open]"), el => el.dataset.expand
+        const expanded = refresh && new Map(Array.from(
+          page.querySelectorAll("details[data-expand]"), el => [el.dataset.expand, el.open]
         ));
-        page.innerHTML = jobPage(j, capabilities);
+        page.innerHTML = jobPage(j, capabilities, batch);
         if (expanded?.size) {
           for (const el of page.querySelectorAll("details[data-expand]"))
-            el.open = expanded.has(el.dataset.expand);
+            if (expanded.has(el.dataset.expand)) el.open = expanded.get(el.dataset.expand);
         }
         bindRepos();
         bindExperiments(j);
+        restoreSelection(j.id);
         updateSelection();
         void bindReport(j);
         document.title = j.title + " · Paper2Run";
@@ -265,6 +266,8 @@ document.addEventListener("click", (e) => {
       const mode = action === "queue-complete" ? "paper" : document.querySelector("#run-mode")?.value;
       const experiment_minutes = Number(document.querySelector("#experiment-minutes")?.value) || undefined;
       await api("jobs/" + job.id + "/queue", {action:op, ids, mode, experiment_minutes, version:job.version, service_revision});
+      if (["start", "resume", "restart"].includes(op) && location.hash === "#/job/" + job.id + "/run")
+        history.replaceState(null, "", "#/job/" + job.id);
       await route();
       if (op === "remove") notify("已移出本轮，已有实验进度保留。");
     });
@@ -438,6 +441,8 @@ for (const ev of ["dragover", "dragleave", "drop"])
     }
   });
 window.addEventListener("hashchange", () => {
+  if (job && page.querySelector(".queue-execution") && location.hash === "#/job/" + job.id + "/results")
+    rememberSelection(job.id);
   $("#feedback").hidden = true;
   pendingEnvironment = "";
   modal.close();

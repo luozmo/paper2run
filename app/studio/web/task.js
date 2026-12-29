@@ -1,6 +1,6 @@
 import { experimentChoices } from "./experiments.js";
 import { repositories, localReport } from "./reading.js";
-import { experimentQueue } from "./queue.js";
+import { experimentQueue, experimentResults, hasResults } from "./queue.js";
 import { recoveryPage, progressText } from "./recovery.js";
 import {
   esc,
@@ -292,10 +292,10 @@ function report(j) {
  }
  `;
 }
-function pipeline(j) {
+function pipeline(j, canView, showingResults) {
   const queued = j.queue && j.queue.phase !== "idle";
   const steps = ["论文分析", "复现计划", "环境准备", !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "复现结果"];
-  const i = queued ? (j.queue.phase === "finished" ? 4 : /环境/.test(j.stage) ? 2 : 3) : j.result
+  const i = showingResults ? 4 : queued ? (j.queue.phase === "running" && /环境/.test(j.stage) ? 2 : 3) : j.result
     ? 4
     : j.checkpoint==="execution" || /执行|数据准备|冒烟/.test(j.stage)
       ? 3
@@ -304,7 +304,14 @@ function pipeline(j) {
         : j.plan || j.stage === "复现计划"
           ? 1
           : 0;
-  return `<ol class="pipeline">${steps.map((s, n) => `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}><b>${n + 1}</b>${s}</li>`).join("")}</ol>`;
+  return `<ol class="pipeline">${steps.map((s, n) => {
+    const label = `<b>${n + 1}</b><span>${s}</span>`;
+    const link = canView && n === (showingResults ? 3 : 4);
+    const target = n === 4 ? "results" : "run";
+    return `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}>${
+      link ? `<a href="#/job/${esc(j.id)}/${target}">${label}</a>` : label
+    }</li>`;
+  }).join("")}</ol>`;
 }
 function nextStep(j, setup) {
   if (j.queue && j.queue.phase !== "idle") return "";
@@ -343,9 +350,19 @@ function nextStep(j, setup) {
  ${!required && j.status === "error" && ["analysis", "review", "environment"].includes(key) ? `<a class="link" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}修改模型设置</a>` : ""}
 </div></section>`;
 }
-export function jobPage(j, setup) {
+export function jobPage(j, setup, view) {
+  const q = j.queue;
+  const showQueue = q && !j.prompt && (j.result || q.phase !== "idle");
+  const canView = showQueue && hasResults(q);
+  const finished = canView && q.phase === "finished" && !j.error && !q.issue &&
+    q.order.length > 0 && q.order.every(id => q.rows.some(r => r.id === id && r.status === "done"));
+  const showingResults = canView && (view === "results" || (!view && finished));
   let body;
-  if (j.paused_reason && !active(j)) body = `<h2>${j.paused_reason.includes("用完") ? "调查次数已用完" : "复现已暂停"}</h2><p role="status">${esc(j.paused_reason)}</p><a class="link" href="#/">返回工作台</a>`;
+  if (showQueue) {
+    const old = j.result ? detail("此前单次实验结果", results(j), false) : "";
+    body = (showingResults ? experimentResults(j) : experimentQueue(j, setup?.model?.connection)) + old;
+  }
+  else if (j.paused_reason && !active(j)) body = `<h2>${j.paused_reason.includes("用完") ? "调查次数已用完" : "复现已暂停"}</h2><p role="status">${esc(j.paused_reason)}</p><a class="link" href="#/">返回工作台</a>`;
   else if (j.recovery) body = recoveryPage(j, setup);
   else if (j.status === "waiting") body = review(j);
   else if (active(j))
@@ -353,16 +370,12 @@ export function jobPage(j, setup) {
   else if (j.status !== "finished")
     body = `<h2>${j.status === "stopped" ? "任务已停止" : "本轮未完成"}</h2>${note(j.remote_pending ? "本地已停止。服务商可能仍在处理已发送的请求，并可能计费。" : j.error || "已保留停止前的记录。", "warn")}${note(j.needs_human)}<a class="link" href="#/">${icon("arrow-left")}返回工作台</a>`;
   else body = j.result ? results(j) : report(j);
-  if (j.queue && !j.prompt && (j.result || j.queue.phase !== "idle")) {
-    const old = j.result ? detail("此前单次实验结果", results(j), false) : "";
-    body = experimentQueue(j, setup?.model?.connection) + old;
-  }
   return `<a href="#/" class="crumb">${icon("arrow-left")}工作台</a>
  <div class="spread heading"><div class="row">${status(j)}<span>${j.sample ? "示例论文" : sourceName[j.source]}</span><span>${esc(j.stage)}</span>${j.revision ? `<span>第 ${j.revision} 版</span>` : ""}</div>
  ${["waiting", "running"].includes(j.status) ? `<button data-click="stop" class="danger">${icon("circle-stop")}停止任务</button>` : ""}</div>
  <h1 class="job-title">${esc(j.title)}</h1>
  ${j.service_label && active(j) ? note("使用 "+j.service_label+"，服务商可能收费。已发出的请求在停止后仍可能计费。") : ""}
- ${pipeline(j)}<div class="job"><section class="work">${j.status === "finished" ? nextStep(j, setup) : ""}${body}${j.status !== "finished" ? nextStep(j, setup) : ""}
+ ${pipeline(j, canView, showingResults)}<div class="job"><section class="work">${j.status === "finished" ? nextStep(j, setup) : ""}${body}${j.status !== "finished" ? nextStep(j, setup) : ""}
  ${!j.queue && !active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
  </section>${sidebar(j)}</div>`;
 }

@@ -118,6 +118,22 @@
   align-items: center;
   font-size: 13px;
 }
+.pipeline a {
+  display: inherit;
+  align-items: center;
+  justify-items: center;
+  gap: inherit;
+  color: var(--green);
+  font-weight: 600;
+  text-decoration: none;
+}
+.pipeline a span {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.pipeline a:hover b {
+  border-color: currentColor;
+}
 .pipeline b {
   width: 22px;
   height: 22px;
