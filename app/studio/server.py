@@ -344,6 +344,11 @@ class Handler(BaseHTTPRequestHandler):
                         "application/json",
                         filename="diagnostics.json",
                     )
+                if match[2] == "cover" and "cover" not in files and snapshot.get("has_cover"):
+                    with pymupdf.open(files["paper"]) as pdf:
+                        if not pdf.is_pdf or pdf.needs_pass or not len(pdf):
+                            raise KeyError("cover")
+                        return self.send_bytes(papers.cover_png(pdf[0]), "image/png")
                 file = files[match[2]]
                 name = None if match[2] == "cover" else match[2] + file.suffix
                 return self.send_bytes(

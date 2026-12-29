@@ -3,6 +3,7 @@ import json
 import threading
 
 import httpx
+import pymupdf
 import pytest
 
 from app.studio import quartet
@@ -30,6 +31,32 @@ def test_unexpected_failure_is_durable(tmp_path):
     entry = Jobs(tmp_path).start("test", "记录", fail)
     assert wait(entry, "error")["error"] == "中断"
     assert Jobs(tmp_path).list()[0]["status"] == "error"
+
+
+def test_missing_cover_is_rendered_from_task_pdf(tmp_path):
+    def prepare(job):
+        with pymupdf.open() as pdf:
+            pdf.new_page(width=600, height=800).insert_text((40, 40), "First page")
+            pdf.save(job.directory / "paper.pdf")
+        job.update(has_cover=True, pages=1)
+
+    with Studio(0, root=tmp_path, evaluation=tmp_path / "none") as server:
+        job = server.jobs.start("test", "PDF", prepare)
+        key = wait(job, "finished")["id"]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False
+            ) as client:
+                response = client.get(f"/api/jobs/{key}/files/cover")
+                assert response.status_code == 200
+                assert response.headers["content-type"] == "image/png"
+                image = pymupdf.Pixmap(response.content)
+                assert (image.width, image.height) == (375, 500)
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_restart_keeps_original_state(tmp_path):

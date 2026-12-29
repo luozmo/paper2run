@@ -84,6 +84,13 @@ def printed_title(page):
     )
 
 
+def cover_png(first: pymupdf.Page) -> bytes:
+    ratio = min(1, 500 / max(first.rect.width, first.rect.height, 1))
+    return first.get_pixmap(
+        matrix=pymupdf.Matrix(ratio, ratio), alpha=False
+    ).tobytes("png")
+
+
 def read_paper(path: Path):
     with pymupdf.open(path) as pdf:
         if pdf.needs_pass:
@@ -92,10 +99,7 @@ def read_paper(path: Path):
             raise ValueError("请选择 1 至 250 页的 PDF。")
         first = pdf[0]
         heading = printed_title(first)
-        ratio = min(1, 500 / max(first.rect.width, first.rect.height))
-        first.get_pixmap(matrix=pymupdf.Matrix(ratio, ratio), alpha=False).save(
-            path.with_name("cover.png")
-        )
+        path.with_name("cover.png").write_bytes(cover_png(first))
         # Hidden hyperlink targets are common in papers with "Code" links.
         links = [
             (p.number + 1, entry.get("uri", ""))
