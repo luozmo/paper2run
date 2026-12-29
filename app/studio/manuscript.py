@@ -29,6 +29,8 @@ def fingerprint(state):
     for group, row in records(state):
         snapshot.append([group, row.get("batch"), row["id"], row["runs"],
                          row.get("sections"), row.get("mixed"), row.get("image")])
+        if row.get("conditions"):
+            snapshot.append(row["conditions"])
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
@@ -77,10 +79,13 @@ def evidence(job, state):
                     record["missing"] = True
                 files.append(record)
             runs.append(dict(seed=run.get("seed"), method=run.get("method"), files=files,
+                             condition=run.get("condition"), repetition=run.get("repetition"),
+                             image=run.get("image_tag"),
                              points=[dict(name=m["name"], value=m["value"], unit=m.get("unit") or "")
                                      for m in points if math.isfinite(m["value"])]))
         groups[f"G{n}"] = dict(
             group=kind, experiment=plain(item.get("experiment_name")) or row["id"],
+            conditions=row.get("conditions", {}),
             dataset=plain(item.get("dataset")), source=plain(notes.get("location")),
             question=plain(notes.get("task")), mixed=bool(row.get("mixed")),
             adjusted=bool(row.get("repaired")), policy=row.get("policy"),
@@ -165,11 +170,12 @@ def prompt(state, groups):
     inputs = {}
     for k, g in groups.items():
         inputs[k] = {field: val for field, val in g.items() if field not in ("paper", "runs", "image")}
-        inputs[k]["runs"] = [{f: r[f] for f in ("seed", "method")} for r in g["runs"]]
+        inputs[k]["runs"] = [{f: r[f] for f in ("seed", "method", "condition", "repetition")} for r in g["runs"]]
         inputs[k]["evidence"] = {a: v for a, v in values.items() if a.startswith(k + ".")}
         inputs[k]["figures"] = {a: g["runs"][i]["files"][j]["name"]
                                 for a, (key, i, j) in pictures.items() if k == key}
-    return PROMPT + json.dumps(_redact({"paper": state.get("title"), "groups": inputs}), ensure_ascii=False)
+    guidance = "conditions 列明同一问题下的配置，runs 按 R 序号记录配置编号和重复序号。比较不同配置的实测差异，明确缺失配置，不得混合求均值。\n"
+    return PROMPT + guidance + json.dumps(_redact({"paper": state.get("title"), "groups": inputs}), ensure_ascii=False)
 
 
 def write(job, runner):

@@ -303,17 +303,17 @@ function stages(j, view) {
     : j.result ? 4 : j.checkpoint === "execution" || /执行|数据准备|冒烟/.test(j.stage) ? 3
     : preparing ? 2 : j.plan || j.stage === "复现计划" ? 1 : 0;
   const main = queued ? 3 : live;
+  const reached = canView ? 4 : main;
   const routes = ["analysis", "plan", "environment", "run", "results"];
   const available = [
     j.files.includes("markdown") || j.files.includes("paper") || j.repository,
     j.plan,
-    j.execution || j.build_progress || preparing || q?.environment_blocked ||
+    j.execution || Object.keys(j.build_progress || {}).length > 0 || preparing || q?.environment_blocked ||
       j.events.some(e => /环境|构建/.test(e.stage)) ||
       q && [...q.rows, ...q.history].some(r => r.image_tag || r.build),
     queued || j.execution,
     canView || j.result,
-  ];
-  available[main] = true;
+  ].map((content, step) => step === main || (step <= reached && Boolean(content)));
   const wanted = routes.indexOf(view);
   const current = available[wanted] ? wanted : finished ? 4 : main;
   const labels = ["论文分析", "复现计划", "环境准备",

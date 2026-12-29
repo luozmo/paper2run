@@ -8,7 +8,7 @@ import statistics
 import uuid
 from copy import deepcopy
 
-from . import budget, findings, environments
+from . import budget, conditions, findings, environments
 from .dataset_storage import StorageBlocked
 from .jobs import Job, Conflict, HumanReviewCancelled, save_json
 
@@ -126,7 +126,7 @@ def _paused_ids(queue):
             if rows.get(k, {}).get("status") in ("paused","pending","running")]
 
 
-def new_queue(state, keys, restart=False, mode=None):
+def new_queue(state, keys, restart=False, mode=None, choices=None):
     plan = state["plan"]
     queue = deepcopy(state.get("queue") or {"rows": {}, "history": []})
     rules = policies(plan, state.get("experiment_notes", {}))
@@ -135,12 +135,16 @@ def new_queue(state, keys, restart=False, mode=None):
     for old in queue["rows"].values():
         if old["status"] in ("running", "pending"):
             old.update(status="paused", current=None)
-    for key in selection(plan, keys):
+    keys = selection(plan, keys)
+    selected_conditions = conditions.select(state, keys, choices)
+    for key in keys:
         row = queue["rows"].get(key)
         if row and restart:
             queue["history"].append(row)
             row = None
-        if row and row["status"] == "done":
+        extending = bool(row and row.get("conditions") and key in (choices or {})
+                         and selected_conditions[key].keys() - row["conditions"].keys())
+        if row and row["status"] == "done" and not extending:
             if not row.get("quick") or mode != "paper":
                 continue
             row["quick"] = False
@@ -148,6 +152,16 @@ def new_queue(state, keys, restart=False, mode=None):
                 row.pop(field,None)
         if not row:
             row = queue["rows"][key] = _entry(key, rules[key])
+        if key in selected_conditions:
+            if extending:
+                selected_conditions[key] = {**row["conditions"], **selected_conditions[key]}
+                for field in ("summary", "verdict", "measurements", "sections"):
+                    row.pop(field, None)
+            if row.get("conditions") and not restart and key in (choices or {}):
+                if not extending and row["conditions"] != selected_conditions[key] and row["runs"]:
+                    raise ValueError("已有测量的实验请继续原配置，或重新运行并保留原记录。")
+            if not row.get("conditions") or key in (choices or {}):
+                row["conditions"] = selected_conditions[key]
         if not row["runs"] and mode is not None:
             rule = row["policy"]
             row["mode"] = mode
@@ -239,7 +253,7 @@ def view(state, job=None, *, include_builds=False):
             elif key != result["current"]:
                 visible.update(status="pending", current=None)
         if row.get("runs"):
-            visible.setdefault("measurements", findings.legacy_measurements(row, items(plan)[key]))
+            visible.setdefault("measurements", [] if row.get("conditions") else findings.legacy_measurements(row, items(plan)[key]))
             visible["verdict"] = findings.comparisons({**row,**visible}, items(plan)[key])
         result["rows"].append(visible)
     for row in queue.get("history", []):
@@ -289,6 +303,7 @@ def public_row(row):
         for k in (
             "id",
             "batch",
+            "conditions",
             "status",
             "reason",
             "failure",
@@ -370,7 +385,8 @@ def command(jobs, job, setup, body):
             if displayed["phase"] != "paused":
                 raise Conflict("当前没有已暂停的实验。")
             keys = displayed["order"]
-        queue = new_queue(state, keys, action == "restart", None if action == "resume" else body.get("mode","paper"))
+        queue = new_queue(state, keys, action == "restart", None if action == "resume" else body.get("mode","paper"),
+                          None if action == "resume" else body.get("conditions"))
         changes = {"experiment_minutes": budget.minutes(body.get(
             "experiment_minutes", displayed["experiment_minutes"]))}
         if body.get("service_revision"):
@@ -750,8 +766,38 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
             return "已切换运行环境，可以继续试跑。"
         session.switch_environment = switch_environment
     configure_environments()
-    while len(row["runs"]) < count:
-        index = len(row["runs"])
+    labels = row.get("conditions")
+
+    def save_points(points, recipe):
+        identity = json.dumps([row.get("image"), recipe], sort_keys=True)
+        method = hashlib.sha256(identity.encode()).hexdigest()[:12]
+        for point in points:
+            point["method"] = method
+            point["image_tag"] = session.spec.image_tag if labels else row.get("spec", {}).get("image_tag")
+            row["runs"].append(point)
+        row.update(recipe=recipe, current=None, measurement_only=True,
+                   repaired=bool(row.get("repaired") or recipe.get("prepare")))
+        methods = {}
+        for run in row["runs"]:
+            methods.setdefault(run.get("condition"), set()).add(run.get("method"))
+        row["mixed"] = any(len(group) > 1 for group in methods.values())
+        _save_queue(parent, queue)
+
+    while True:
+        if labels:
+            index, pending = conditions.next_round(row, count)
+            if not pending:
+                break
+            session.context["comparison"] = dict(
+                selected=labels, pending=pending, repetition=index+1,
+                saved=[{k: p.get(k) for k in ("condition", "repetition", "seed", "measurements")}
+                       for p in row["runs"]],
+            )
+            session.save_partial = save_points
+        else:
+            index = len(row["runs"])
+            if index >= count:
+                break
         parent.check()
         _save_queue(parent, queue)
         if queue["pause"]:
@@ -759,19 +805,16 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
             return
         row["current"] = index + 1
         _save_queue(parent, queue)
-        point, recipe = session.measure(policy, index, row.get("recipe"))
-        identity = json.dumps([row.get("image"), recipe], sort_keys=True)
-        point["method"] = hashlib.sha256(identity.encode()).hexdigest()[:12]
-        row.update(recipe=recipe, current=None, measurement_only=True,
-                   repaired=bool(row.get("repaired") or recipe.get("prepare")))
-        row["runs"].append(point)
-        row["mixed"] = len({p.get("method") for p in row["runs"]}) > 1
-        _save_queue(parent, queue)
+        recipe = row.get("recipe")
+        if labels and recipe and set(recipe.get("conditions", labels)) != set(pending):
+            recipe = None
+        point, recipe = session.measure(policy, index, recipe)
+        save_points(point if labels else [point], recipe)
     rule = dict(policy, count=1, aggregate="single") if row.get("quick") else policy
     row["measurements"] = findings.collect(dict(row, policy=rule),plan)
     child.log("实验结果","正在整理本次实验的发现和证据。")
     row["sections"] = findings.interpret(session, row, plan)
     row["status"] = "done"
-    if not row.get("mixed") and len(row["measurements"]) == 1 and all("value" in point for point in row["runs"]):
+    if not labels and not row.get("mixed") and len(row["measurements"]) == 1 and all("value" in point for point in row["runs"]):
         row["summary"] = summary([point["value"] for point in row["runs"]], rule)
     row["verdict"] = findings.comparisons(row,plan)

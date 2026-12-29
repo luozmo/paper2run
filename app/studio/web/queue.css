@@ -1,3 +1,15 @@
+.additional-configs { margin:0 0 18px; font-size:14px; }
+.configuration-list { border-block:1px solid #dce5e2; margin:12px 0 0; }
+.configuration-list summary { font-size:14px; color:var(--green); padding:10px 0; }
+.configuration-list label,.configuration-list > div {
+  display:flex; align-items:baseline; gap:10px; padding:7px 0; font-size:14px;
+  overflow-wrap:anywhere; line-height:1.5;
+}
+.configuration-list label { cursor:pointer; }
+.configuration-list input { width:16px; height:16px; flex:none; accent-color:var(--green); }
+.configuration-list small { margin-left:auto; flex:none; }
+.plan-record .configuration-list { margin:0 16px 14px; }
+.queue-item .configuration-list { margin-bottom:14px; border-bottom:0; }
 .queue .results-link { margin:12px 0; font-size:14px; }
 .queue { padding: 20px 0; margin-bottom: 24px; border-bottom: 1px solid #cfded8; }
 .result-downloads,.run-mode { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; margin:14px 0; font-size:14px; }

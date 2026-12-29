@@ -71,6 +71,20 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         ).raise_for_status()
         key = client.post("/api/jobs/pdf", content=content).json()["id"]
         session = ClientJob(client, jobs, key, [])
+        if scenario == "single":
+            browser = engine.chromium.launch(channel="chrome")
+            try:
+                preview = browser.new_page()
+                session.state("waiting")
+                for suffix in ("", "/environment", "/results"):
+                    preview.goto("about:blank")
+                    preview.goto(str(client.base_url) + "#/job/" + key + suffix)
+                    preview.locator(".pipeline").wait_for(timeout=5000)
+                    assert preview.locator(".pipeline a").count() == 0
+                    assert preview.locator(".pipeline [aria-disabled=true]").count() == 4
+                    assert preview.locator(".work").get_attribute("data-stage") == "0"
+            finally:
+                browser.close()
         session.press("choose", REPO)
         session.resume(session.state("finished"))
         session.press("plan")
@@ -87,6 +101,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         boxes = page.locator('[name="candidate"]')
         boxes.first.wait_for()
         assert boxes.count() == 2
+        assert page.locator(".pipeline a").all_text_contents() == ["1论文分析"]
         assert "论文目标" not in page.locator("#experiment-list").inner_text()
         limit = page.locator("#experiment-minutes")
         assert limit.input_value() == "60"

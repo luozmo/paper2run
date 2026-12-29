@@ -220,6 +220,9 @@ class Job:
                 if value != options[0]:
                     raise ValueError("请选择有效的实验。")
                 reply["experiments"] = options
+                from .conditions import select
+                reply["conditions"] = {key: list(labels) for key, labels in
+                                       select(self.state, options, body.get("conditions")).items()}
                 reply["mode"] = body.get("mode","paper")
                 reply["experiment_minutes"] = budget.minutes(body.get("experiment_minutes", budget.DEFAULT_MINUTES))
             self.reply = reply

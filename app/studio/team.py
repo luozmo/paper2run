@@ -110,6 +110,7 @@ def review(job: Job, agent, context, text: str, *, draft=None):
         if answer["action"] == "approve":
             if answer.get("experiments"):
                 job.update(queue_selection=answer["experiments"], queue_plan=doc,
+                           queue_conditions=answer.get("conditions"),
                            queue_mode=answer.get("mode","paper"), experiment_minutes=answer["experiment_minutes"])
             if ids:
                 plan = cli._select_reproduction_candidate(plan, answer["value"])
@@ -140,6 +141,7 @@ def prepare_selected(job, agent, context, plan):
     text = "\n\n".join(page.text for page in load_pdf(job.directory / "paper.pdf").pages)
     folder = job.workspace / "planning"
     plan, hints = reader.detail(agent, context.report, text, plan, folder,
+                                conditions=notes[key].get("conditions"),
                                 feedback=lambda issue: job.log("复现计划", "正在请模型修正。" + issue))
     item = next(c for c in plan.experiment_candidates if c.candidate_id == key)
     note = dict(notes[key], needs_detail=False)
@@ -569,8 +571,9 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
         plan = review(job, agent, context, text, draft=draft)
         if job.state.get("queue_selection"):
             from . import queueing
-            queue = queueing.new_queue(job.state, job.state["queue_selection"],mode=job.state.get("queue_mode"))
-            job.update(queue=queue, queue_selection=None, checkpoint=None)
+            queue = queueing.new_queue(job.state, job.state["queue_selection"],
+                                       mode=job.state.get("queue_mode"), choices=job.state.get("queue_conditions"))
+            job.update(queue=queue, queue_selection=None, queue_conditions=None, checkpoint=None)
             return queueing.drive(job, setup, agent, context)
     path = job.workspace / "environment"
     tag = cli._build_image_tag(job.directory.name)

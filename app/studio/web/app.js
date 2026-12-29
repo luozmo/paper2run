@@ -4,7 +4,7 @@ import { settings, permission } from "./settings.js";
 import { bindModel } from "./models.js";
 import { bindReport, bindRepos } from "./reading.js";
 import { bindExperiments, chosen } from "./experiments.js";
-import { rememberSelection, restoreSelection, updateSelection } from "./queue.js";
+import { configurationChoices, restoreConfigurations, rememberSelection, restoreSelection, updateSelection } from "./queue.js";
 import { jobPage } from "./task.js";
 
 let data,
@@ -38,7 +38,7 @@ function rememberPlan() {
   const checked = name => Array.from(page.querySelectorAll(`[name=${name}]:checked`), el => el.value);
   planDraft = {
     id: job.id, revision: job.revision, prompt: job.prompt?.id,
-    candidates: checked("candidate"), compare: checked("compare"),
+    candidates: checked("candidate"), compare: checked("compare"), choices: configurationChoices(),
     inputs: ["experiment-query","experiment-group","run-mode","experiment-minutes"]
       .map(id => [id, document.getElementById(id)?.value]),
   };
@@ -52,6 +52,7 @@ function restorePlan(j) {
   }
   for (const el of page.querySelectorAll("[name=candidate],[name=compare]"))
     el.checked = (el.name === "compare" ? planDraft.compare : planDraft.candidates).includes(el.value);
+  restoreConfigurations(planDraft.choices);
   for (const selector of ["#experiment-query", "[name=candidate]", "[name=compare]"])
     page.querySelector(selector)?.dispatchEvent(new Event(selector.startsWith("#") ? "input" : "change", {bubbles:true}));
 }
@@ -229,6 +230,7 @@ async function decide(action, value = "", experiments) {
     run_id: current.run_id,
     prompt: current.prompt?.id,
     experiments,
+    conditions: experiments ? configurationChoices(experiments) : undefined,
     mode: document.querySelector("#run-mode")?.value,
     experiment_minutes: Number(document.querySelector("#experiment-minutes")?.value) || undefined,
     action,
@@ -293,7 +295,8 @@ document.addEventListener("click", (e) => {
       const service_revision = op === "remove" ? undefined : el.dataset.service || document.querySelector(".queue")?.dataset.service;
       const mode = action === "queue-complete" ? "paper" : document.querySelector("#run-mode")?.value;
       const experiment_minutes = Number(document.querySelector("#experiment-minutes")?.value) || undefined;
-      await api("jobs/" + job.id + "/queue", {action:op, ids, mode, experiment_minutes, version:job.version, service_revision});
+      const conditions = op === "start" && action !== "queue-complete" ? configurationChoices(ids) : undefined;
+      await api("jobs/" + job.id + "/queue", {action:op, ids, mode, conditions, experiment_minutes, version:job.version, service_revision});
       if (["start", "resume", "restart"].includes(op) && location.hash === "#/job/" + job.id + "/run")
         history.replaceState(null, "", "#/job/" + job.id);
       await route();
@@ -429,6 +432,18 @@ modal.addEventListener("submit", (e) => {
 file.addEventListener("change", () => upload(file.files[0], file.dataset.kind));
 document.addEventListener("change", (e) => {
   if (e.target.name === "queue-pick") updateSelection();
+  if (e.target.name === "config") {
+    const list = e.target.closest(".configuration-list");
+    const choices = configurationChoices([list.dataset.group]);
+    if (!choices[list.dataset.group].length) {
+      e.target.checked = true;
+      notify("至少保留一种配置。取消整项请取消勾选实验。");
+    } else {
+      restoreConfigurations(choices);
+      const pick = list.parentElement.querySelector("[name=candidate],[name=queue-pick]");
+      if (pick && !pick.checked) pick.click();
+    }
+  }
   if (e.target.id === "batch-choice") location.hash = e.target.value;
   if (e.target.closest("#storage-form")) {
     const form = $("#storage-form");

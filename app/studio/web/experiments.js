@@ -1,5 +1,5 @@
 import { esc, icon, percent } from "./ui.js";
-import {runMode} from "./queue.js";
+import {runMode, configurationList} from "./queue.js";
 
 function options(j) {
   const p = j.plan;
@@ -50,11 +50,12 @@ function item(j, c, checked, count, readOnly) {
           !x.goal ? "" : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
         ],
       ]);
+  const configs = configurationList(c.candidate_id, j.experiment_notes?.[c.candidate_id]?.conditions, null, readOnly);
   if (readOnly) return `<details class="experiment-row plan-record" data-expand="plan-${esc(c.candidate_id)}">
-    <summary><span class="experiment-pick">${heading}</span>${icon("chevron-down")}</summary>${info}</details>`;
+    <summary><span class="experiment-pick">${heading}</span>${icon("chevron-down")}</summary>${configs}${info}</details>`;
   return `<div class="experiment-row">
  <label class="experiment-pick"><input type="${j.queue ? "checkbox" : "radio"}" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
-  ${heading}</label>
+  ${heading}</label>${configs}
   <div class="experiment-controls">
     <details class="experiment-more"><summary>实验说明 ${icon("chevron-down")}</summary>
       ${info}

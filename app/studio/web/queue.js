@@ -5,6 +5,40 @@ const needsModel = row => row.status === "failed" && row.reason === "请先在�
 
 let returningSelection;
 
+export function configurationList(id, labels, selected, readOnly=false, runs=[]) {
+  const entries = Object.entries(labels || {});
+  if (!entries.length) return "";
+  const total = entries.length;
+  return `<details class="configuration-list" data-expand="configs-${esc(id)}" data-group="${esc(id)}">
+    <summary><span>${readOnly ? total+" 种配置" : "已选 "+(selected ? Object.keys(selected).length : total)+" / "+total+" 种配置"}</span>${icon("chevron-down")}</summary>
+    ${entries.map(([key,label]) => {
+      const n = runs.filter(r=>r.condition===key).length;
+      return readOnly ? `<div>${esc(label)}${runs.length ? `<small>${n ? n+" 条记录" : "暂无记录"}</small>` : ""}</div>`
+        : `<label><input type="checkbox" name="config" value="${esc(key)}" ${!selected || selected[key] ? "checked":""}>${esc(label)}</label>`;
+    }).join("")}</details>`;
+}
+
+export function configurationChoices(ids) {
+  const selections = {};
+  for (const el of document.querySelectorAll(".configuration-list[data-group]")) {
+    if (ids && !ids.includes(el.dataset.group)) continue;
+    if (el.querySelector("[name=config]"))
+      selections[el.dataset.group] = Array.from(el.querySelectorAll("[name=config]:checked"), n => n.value);
+  }
+  return selections;
+}
+
+export function restoreConfigurations(choices) {
+  for (const el of document.querySelectorAll(".configuration-list[data-group]")) {
+    const selected = choices?.[el.dataset.group];
+    if (!selected) continue;
+    const boxes = el.querySelectorAll("[name=config]");
+    if (!boxes.length) continue;
+    for (const box of boxes) box.checked = selected.includes(box.value);
+    el.querySelector("summary span").textContent = `已选 ${selected.length} / ${boxes.length} 种配置`;
+  }
+}
+
 const duration = minutes => minutes < 60 ? minutes + " 分钟" : minutes / 60 + " 小时";
 
 export function runMode(rows, minutes = 60) {
@@ -12,10 +46,10 @@ export function runMode(rows, minutes = 60) {
   return `<div class="run-options">
     ${repeated ? `<label class="run-mode">新实验的运行方式
     <select id="run-mode">
-      <option value="once">先运行一次</option>
+      <option value="once">每种配置先运行一次</option>
       <option value="paper">按论文次数运行</option>
     </select></label>` : ""}
-    <label class="run-mode">每项实验时限
+    <label class="run-mode">每组实验时限
       <select id="experiment-minutes">
         ${[10,30,60,120,180].map(n => `<option value="${n}" ${n===minutes?"selected":""}>${duration(n)}</option>`).join("")}
       </select>
@@ -36,7 +70,7 @@ export function updateSelection() {
 export function rememberSelection(id) {
   const ids = Array.from(document.querySelectorAll("[name=queue-pick]:checked"), el => el.value);
   returningSelection = {
-    id, ids: new Set(ids),
+    id, ids: new Set(ids), choices:configurationChoices(),
     mode: document.querySelector("#run-mode")?.value,
     minutes: document.querySelector("#experiment-minutes")?.value,
   };
@@ -44,7 +78,8 @@ export function rememberSelection(id) {
 
 export function restoreSelection(id) {
   if (returningSelection?.id !== id || !document.querySelector(".queue-execution")) return;
-  const {mode, minutes, ids} = returningSelection;
+  const {mode, minutes, ids, choices} = returningSelection;
+  restoreConfigurations(choices);
   returningSelection = null;
   for (const el of document.querySelectorAll("[name=queue-pick]")) el.checked = ids.has(el.value);
   const run = document.querySelector("#run-mode"), time = document.querySelector("#experiment-minutes");
@@ -63,9 +98,9 @@ function resultDetails(j, r, c, canRestart) {
     const measure = (m,i) => {
       if (!m || shown.has(i)) return "";
       shown.add(i);
-      const label = p.internal || r.runs.length === 1 ? "实测值" :
+      const label = p.internal || m.values?.filter(v=>v!=null).length === 1 ? "实测值" :
         ({mean:"平均值",median:"中位数",min:"最小值",max:"最大值"}[p.aggregate] || "汇总");
-      return `<div class="finding"><strong>${r.quick?"论文对照项 · ":""}${esc(m.name)}</strong>${m.derived?"<small>由实验输出整理</small>":""}<dl>
+      return `<div class="finding"><strong>${m.condition ? esc(r.conditions[m.condition])+" · " : r.quick?"论文对照项 · ":""}${esc(m.name)}</strong>${m.derived?"<small>由实验输出整理</small>":""}<dl>
         ${m.value != null ? `<dt>${label}</dt><dd>${score(m.value,m.unit)}</dd>` : ""}
         ${m.spread != null ? `<dt>标准差</dt><dd>${score(m.spread,m.unit)}</dd>` : ""}
         ${m.reference != null ? `<dt>论文报告值</dt><dd>${score(m.reference,m.unit)}</dd>` : ""}
@@ -80,7 +115,7 @@ function resultDetails(j, r, c, canRestart) {
       const image = file.kind.startsWith("image/");
       return `<a class="result-output" href="${url}" ${image?'target="_blank" rel="noopener"':"download"}>
         ${image ? `<img src="${url}" loading="lazy" alt="${esc(file.name)}">` : ""}
-        <span>第 ${i+1} 次 · ${esc(file.name)}</span></a>`;
+        <span>${r.conditions ? esc(r.conditions[r.runs[i].condition])+" · " : ""}第 ${r.runs[i].repetition || i+1} 次 · ${esc(file.name)}</span></a>`;
     }
     const findings = (r.sections || []).map(section=>`<section class="finding">
       <h3>${esc(section.title)}</h3><p>${esc(section.body)}</p>
@@ -97,7 +132,7 @@ function resultDetails(j, r, c, canRestart) {
       ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
       <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}">
         <summary>每次运行记录 ${icon("chevron-down")}</summary>
-        ${r.runs.map((run,i)=>`<p>第 ${i+1} 次${r.mixed && run.method?" · 方案 "+esc(run.method):""}${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
+        ${r.runs.map((run,i)=>`<p>${run.condition ? esc(r.conditions[run.condition])+" · " : ""}第 ${run.repetition || i+1} 次${r.mixed && run.method?" · 方案 "+esc(run.method):""}${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
           ${(run.measurements || measures.map(m=>({...m,value:m.values[i]}))).map(m=>`<div class="spread"><span>${esc(m.name)}</span><span>${score(m.value,m.unit)}</span></div>`).join("")}`).join("")}
       </details>
       ${canRestart ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
@@ -127,6 +162,7 @@ export function hasResults(q) {
 
 function coverage(r) {
   if (r.status !== "done") return "部分结果";
+  if (r.conditions) return Object.keys(r.conditions).length+" 种配置";
   if (r.evidence_gap && !r.measurements?.length) return "缺少目标结果";
   if (r.quick) return "已运行一次";
   return r.evidence_gap ? "部分结果" : "已完成";
@@ -143,7 +179,7 @@ export function experimentResults(j, connection) {
     return `<details class="queue-item queue-complete" data-expand="report-${esc(r.batch || r.id)}" ${index === 0 ? "open" : ""}>
       <summary class="queue-line"><strong>${esc(c.experiment_name)}</strong>
         <span class="queue-status">${label}</span>
-        <span class="queue-view">${r.runs.length} 次记录 ${icon("chevron-down")}</span>
+        <span class="queue-view">${r.runs.length} 条记录 ${icon("chevron-down")}</span>
       </summary>
       ${resultDetails(j, r, c, false)}
     </details>`;
@@ -193,22 +229,28 @@ export function experimentQueue(j, connection) {
     const active = !history && current === r && r.status === "running";
     const inactive = ["running","pending"].includes(r.status) && !active;
     const step = active && r.current ?
-      (j.stage === "实验准备" ? "正在准备数据和运行方式" : "正在运行第 " + r.current + " 次") : "";
+      (j.stage === "实验准备" ? "正在准备数据和运行方式" :
+       r.conditions ? "正在执行第 " + r.current + " 轮配置对照" : "正在运行第 " + r.current + " 次") : "";
     const previousSetup = !history && needsModel(r);
     const excluded = running && previousSetup && !q.order.includes(r.id);
     const state = preparing && current === r ? "准备中" : excluded ? "本次未选择" : previousSetup && connection ? "待运行" :
       inactive ? (!history && running && q.order.includes(r.id) ? "排队中" : "已暂停") : labels[r.status];
     const chosen = !history && !running && r.status !== "done";
     const waiting = needSetup && !history;
-    const progress = !p.internal && p.known && p.count > 1 && (r.runs.length || active)
+    const progress = r.conditions ? `<small>${r.runs.length} 条记录</small>` : !p.internal && p.known && p.count > 1 && (r.runs.length || active)
       ? `<small>${r.runs.length} / ${p.count} 次</small>` : "";
     const status = `<span class="queue-status">${r.status==="done" ? coverage(r) : state}${r.quick?"":progress}</span>`;
     const name = esc(c.experiment_name);
     if (r.status === "done" && r.runs.length) {
+      const remaining = Object.fromEntries(Object.entries(j.experiment_notes?.[r.id]?.conditions || {})
+        .filter(([key]) => !r.conditions?.[key]));
       return `<details class="queue-item queue-complete" data-expand="result-${esc(r.batch || r.id)}">
         <summary class="queue-line"><strong>${name}</strong>${status}
           <span class="queue-view">查看结果 ${icon("chevron-down")}</span></summary>
-        ${r.quick && !running && !history && connection ? `<button class="secondary" data-click="queue-complete" data-id="${esc(r.id)}">${icon("play")}补齐剩余 ${p.count-1} 次</button>`:""}
+        ${r.quick && !running && !history && connection ? `<button class="secondary" data-click="queue-complete" data-id="${esc(r.id)}">${icon("play")}${r.conditions ? "每种配置" : ""}补齐剩余 ${p.count-1} 次</button>`:""}
+        ${!running && !history && connection && Object.keys(remaining).length ?
+          `<div class="additional-configs"><b>尚未选择的配置</b>${configurationList(r.id, remaining)}
+          <button class="secondary" data-click="queue-one" data-id="${esc(r.id)}">${icon("play")}补跑选中配置</button></div>` : ""}
         ${results(r,c,history)}</details>`;
     }
     const action = r.status === "paused" || r.status === "saved" || inactive ? "继续运行" : r.status === "failed" && !previousSetup ? "重试" : "开始运行";
@@ -219,6 +261,7 @@ export function experimentQueue(j, connection) {
       ${status}
       ${chosen && !waiting ? `<button class="link queue-one" data-click="queue-one" data-id="${esc(r.id)}" aria-label="${action} · ${name}">${icon("play")}${action}</button>` : ""}
       </div>
+      ${configurationList(r.id, chosen && !r.runs.length ? j.experiment_notes?.[r.id]?.conditions : r.conditions, r.conditions, !chosen || !!r.runs.length, r.runs)}
       ${r.agent_progress ? `<p class="agent-progress"><strong>AI 进展</strong> ${esc(r.agent_progress)}</p>` : ""}
       ${!previousSetup && r.reason ? `<p class="queue-warning">${esc(r.reason)}</p>` : ""}
       ${r.failure ? `<details class="queue-error" data-expand="failure-${esc(r.id)}">
@@ -237,7 +280,7 @@ export function experimentQueue(j, connection) {
     return `<section class="queue-order"><b>${heading} · ${group.length} 项</b>
       <ol>${group.map(r=>{
         const name = esc(candidate(r.id).experiment_name);
-        const progress = r.quick ? "先运行一次" : r.policy.internal ? "由脚本汇总" : r.policy.known ?
+        const progress = r.conditions ? "已取得 "+new Set(r.runs.map(run=>run.condition)).size+" / "+Object.keys(r.conditions).length+" 种配置的记录" : r.quick ? "先运行一次" : r.policy.internal ? "由脚本汇总" : r.policy.known ?
           "已完成 "+r.runs.length+" / "+r.policy.count+" 次，剩余 "+Math.max(0,r.policy.count-r.runs.length)+" 次" : "单次运行";
         const phase = current === r ? (preparing ? "准备中" : "正在运行") : r.status === "pending" && running ? "等待中" : "";
         return `<li><div class="queue-entry"><span>${phase?`<b>${phase}</b> `:""}${name}<small>${progress}</small></span>
@@ -251,7 +294,7 @@ export function experimentQueue(j, connection) {
     <div class="spread"><h2>${title}</h2><span>已完成 ${count} / ${rows.length} 项</span></div>
     ${hasResults(q) ? `<a class="link results-link" href="#/job/${esc(j.id)}/results">查看复现结果与下载 ${icon("arrow-right")}</a>` : ""}
     ${queueList}
-    ${running ? `<p class="muted">每项实验时限 · ${duration(q.experiment_minutes ?? 60)}</p>`
+    ${running ? `<p class="muted">每组实验时限 · ${duration(q.experiment_minutes ?? 60)}</p>`
       : left.length || rows.some(r => r.quick) ? runMode(rows, q.experiment_minutes) : ""}
     ${j.error || q.issue ? `<p class="queue-warning" role="alert">${esc(q.storage_blocked ? q.issue : j.error || q.issue)}</p>`:""}
     ${needSetup ? `<div class="queue-setup">

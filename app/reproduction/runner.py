@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -278,8 +279,12 @@ class DockerSandboxRunner:
         try:
             if not run_dir.resolve().is_relative_to(self.workspace):
                 raise ValueError("输出目录越界")
-            args = self._arguments(request, name, output)
-            output.mkdir(parents=True)
+            # Docker Desktop's Windows mount can fail with EIO on deep run paths.
+            # Only expose the empty staging directory, never the CLI config.
+            staging = config_root / "out" if os.name == "nt" else output
+            args = self._arguments(request, name, staging)
+            run_dir.mkdir(parents=True)
+            staging.mkdir()
             if os.name != "nt":
                 run_dir.chmod(0o700)
                 output.chmod(0o777)  # Unprivileged container uid inside private parent.
@@ -308,6 +313,9 @@ class DockerSandboxRunner:
                     )
                     if cleanup.returncode and b"No such container" not in cleanup.stderr:
                         result.error_summary += "，清理失败，请检查容器"
+                finally:
+                    if staging != output:
+                        shutil.move(staging, output)
             if result.exit_code == 0:
                 result.status = "success"
             elif result.exit_code is not None:

@@ -48,6 +48,9 @@ request.remaining_seconds 是本实验剩余的总秒数，含诊断、训练和
 _BOOT = """import json,sys,os,shutil,subprocess
 args,prep,cwd,collect,env=json.loads(sys.argv[1])
 os.environ.update(env)
+with open('/outputs/.write-check','xb') as probe:
+    probe.write(b'1')
+os.unlink('/outputs/.write-check')
 shutil.copytree('.', '/tmp/source', symlinks=True, ignore=shutil.ignore_patterns('.git'))
 os.chdir('/tmp/source')
 os.chdir(cwd)
@@ -270,6 +273,17 @@ def paper_excerpt(pages, query, offset=0):
     return {"page": query, "excerpt": text[offset:offset+6000], "length": len(text)}
 
 
+_COMPARISON = """
+本项是一个研究问题，全部配置共用当前会话、环境、数据和时限。comparison.selected 是用户要对照的配置；
+本轮只执行 comparison.pending 中列出的编号，每个编号按 request.repeats_in_process 执行，配置不是重复种子。
+你自行决定用一个批量脚本还是多条 run，尽量共享准备和计算。选择部分配置运行时必须在 run 动作附 "conditions":["C1","C2"]，省略时表示本轮全部待测配置。
+在 /outputs/measurements.json 写入列表，例如 [{"condition":"C1","name":"指标名","value":实测数字,"unit":"单位","files":["文件名"]}]。
+每项必须明确 condition。files 可省略；定性结果允许只写 condition 和 files，必须引用可核验的图片、CSV、TSV、PDF、JSON 或 TXT 附件。使用真实输出，不要把其他配置或基线冒充本项。
+每完成一种配置立即原子更新累积列表，保留其余已完成项。若某项失败，先完成可行部分，依据反馈只补齐缺失项。
+saved 中的已存实测可用于绘制组内对比图，须保持相同数据划分、计量方法和可比的随机性。勿把各配置合并求均值。
+"""
+
+
 class Session:
     def __init__(self, job, agent, repo, spec, plan, inspection, docker):
         self.job, self.agent, self.repo, self.spec = job, agent, repo, spec
@@ -300,7 +314,14 @@ class Session:
         }
         self.last = None
         self.quick = False
+        self.queued_actions = []
         self.publish_progress = None
+        if self.start_index:
+            self.context["resume"] = (
+                f"用户已重新发起本项。前 {self.start_index} 条属于历史尝试，环境可能已变化。"
+                "先低成本重新验证历史阻塞点，不得仅凭旧失败记录停止。"
+                "每次启动时会先检查 /outputs 可写性。验证成功后沿用已确认的训练方法，只补缺少的配置。"
+            )
 
     def remember(self, action, result, **meta):
         item = {"action": action, "result": result, **meta}
@@ -363,6 +384,11 @@ class Session:
         ):
             raise ValueError("实验镜像已变化，无法继续本次实验。")
         probe = "python" in action
+        comparison = self.context.get("comparison")
+        if comparison and not probe:
+            from . import conditions
+            keys = conditions.requested(action, comparison["pending"])
+            action = dict(action, conditions=keys)
         seed = None
         cwd = action.get("cwd", ".")
         env = {}
@@ -440,13 +466,31 @@ class Session:
                 f"进程被强制结束，容器内存上限 {self.runner.memory_mb} MiB。请检查峰值内存和数据转换方式。"
             )
         self.last = report
+        captured = []
+        if comparison and not probe:
+            try:
+                captured = conditions.points(result, keys, index, seed)
+            except (ValueError, OSError) as exc:
+                report["note"] = f"配置记录无法读取：{public_read(str(exc))[:200]}"
+            if captured:
+                report["recorded"] = [p["condition"] for p in captured]
+            elif result.status == "success" and not report.get("note"):
+                report["note"] = "尚无可归属到配置的实测。请在 measurements.json 中逐条注明 condition、name、value 或附件 files。"
         try:
             self.job.check()
         except budget.ExperimentTimeout:
             report["deadline"] = True
             self.remember(action, report, failure="达到单项时限，已保留本次命令和输出，未确认训练检查点。")
+            if captured:
+                self.save_partial(captured, action)
             raise
-        if not probe and result.status == "success":
+        if captured:
+            if result.status == "success":
+                self.remember(action, dict(status="measured", recorded=report["recorded"]))
+            else:
+                self.remember(action, report, failure="部分配置已保存，请仅处理剩余配置。")
+            return captured
+        if not comparison and not probe and result.status == "success":
             readings = []
             for target in self.plan.targets:
                 reading = runner_metric(target, result)
@@ -555,6 +599,21 @@ class Session:
 
     def measure(self, policy, index, recipe=None):
         self.resume_downloads()
+        comparison = self.context.get("comparison")
+        if comparison:
+            while self.queued_actions:
+                turn, action = self.queued_actions.pop(0)
+                if turn != index:
+                    self.queued_actions.clear()
+                    break
+                self.job.check()
+                point = self._try(action, policy, index)
+                if point:
+                    return point, action
+                if self.history[-1].get("failure"):
+                    self.queued_actions.clear()
+                    recipe = None
+                    break
         # A recipe is a tool request, subject to the same feedback as a new one.
         last_run = next((e for e in reversed(self.history) if "run" in e["action"]), None)
         retrying_failure = last_run and last_run["action"] == recipe and last_run.get("failure")
@@ -575,7 +634,7 @@ class Session:
                 )
             self.job.log("实验准备", "正在根据现有文件和运行结果调整实验方案。")
             raw = self.agent.run_agent_turn(
-                _INSTRUCTIONS + "\n" + json.dumps(info, ensure_ascii=False),
+                _INSTRUCTIONS + (_COMPARISON if info.get("comparison") else "") + "\n" + json.dumps(info, ensure_ascii=False),
                 self.job.workspace, "experiment",
             )
             self.job.check()
@@ -607,13 +666,16 @@ class Session:
                 reviewed = True
                 self.remember({}, "请检查未尝试的路径。若确有外部限制，请给出证据和原因。")
                 continue
-            for action in tools[:5]:
+            for pos, action in enumerate(tools[:5]):
                 self.job.check()
                 if not isinstance(action, dict):
                     self.remember({}, "需要工具对象。", failure="工具参数无效。")
                     continue
                 point = self._try(action, policy, index)
                 if point:
+                    if comparison:
+                        self.queued_actions = [(index, a) for a in tools[pos+1:5]
+                                               if isinstance(a, dict)]
                     return point, action
             # Compare observations as well as requests. Retrying after a change is useful.
             turn = [e for e in self.history[start:] if "notebook" not in e]

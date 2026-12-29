@@ -96,8 +96,14 @@ def _report(state, groups, draft, attachments):
         for paragraph in section["paragraphs"]:
             doc.add_paragraph(_text(paragraph))
         if section["table"]:
-            rows = [(label, _value(values[actual]), _value(values.get(ref)))
-                    for label, actual, ref in section["table"]]
+            rows = []
+            for label, actual, ref in section["table"]:
+                key, index, _ = actual.split(".")
+                run = groups[key]["runs"][int(index[1:])-1]
+                condition = groups[key]["conditions"].get(run["condition"])
+                if condition and condition not in label:
+                    label = f"{condition} · {label}"
+                rows.append((label, _value(values[actual]), _value(values.get(ref))))
             _table(doc, ["测量项目", "本次实测", "论文报告值"], rows, [3.8, 1.35, 1.35])
         for key, caption in section["figures"]:
             locator = pictures.get(key)
@@ -143,14 +149,15 @@ def _report(state, groups, draft, attachments):
 def _bundle(state, groups, draft, attachments):
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
-    writer.writerow(["组别", "实验", "数据集", "运行序号", "随机种子", "运行方案", "指标", "实测值", "单位", "证据编号"])
+    writer.writerow(["组别", "实验", "数据集", "配置", "配置内重复序号", "记录序号", "随机种子", "运行方案", "指标", "实测值", "单位", "证据编号"])
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for key, group in groups.items():
             for i, run in enumerate(group["runs"]):
                 for n, point in enumerate(run["points"], 1):
                     writer.writerow([_cell(x) for x in [
-                        key, group["experiment"], group["dataset"], i + 1, run["seed"],
+                        key, group["experiment"], group["dataset"], group["conditions"].get(run["condition"]),
+                        run["repetition"] or i+1, i + 1, run["seed"],
                         run["method"], point["name"], point["value"], point["unit"],
                         f"{key}.R{i+1}.M{n}",
                     ]])
