@@ -67,7 +67,7 @@ export function bindRepos() {
   more?.addEventListener("toggle", sync);
 }
 
-export function localReport(j) {
+export function localReport(j, review = false) {
   const source =
     j.source === "import"
       ? "导入记录"
@@ -90,15 +90,15 @@ export function localReport(j) {
     .join("");
   const version = j.checkout?.revision || j.commit;
   return `<div class="reader">
-    <div class="spread"><h2>${source}报告</h2><div class="row report-links">${buttons}</div></div>
-    ${facts ? `<p class="chosen-summary"><b>已选实验</b>　${esc(facts)}</p>` : ""}
+    <div class="spread"><h2>${review ? "论文分析" : source + "报告"}</h2><div class="row report-links">${buttons}</div></div>
+    ${!review && facts ? `<p class="chosen-summary"><b>已选实验</b>　${esc(facts)}</p>` : ""}
     ${
       repo
         ? `<p class="source-label">代码来源　${external(repo, repo.replace("https://github.com/", ""))}
     ${version ? `<span title="${esc(version)}">${j.checkout?.kind === "git" ? "本地检出" : "归档版本"} ${esc(version.slice(0, 12))}</span>` : ""}</p>`
         : ""
     }
-    ${j.files.includes("markdown") ? `<article id="report-reader" aria-label="本地分析报告正文"><p class="sub">正在读取本地报告…</p></article>` : "<p>没有可预览的 Markdown 报告。</p>"}
+    ${j.files.includes("markdown") ? `<article id="report-reader" aria-label="本地分析报告正文"><p class="sub">正在读取本地报告…</p></article>` : review && j.files.includes("paper") ? `<a class="link" href="/api/jobs/${j.id}/files/paper" download>${icon("download")}论文原文（PDF）</a>` : "<p>没有可预览的 Markdown 报告。</p>"}
  </div>`;
 }
 

@@ -1,3 +1,4 @@
+import json
 import subprocess
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -13,6 +14,29 @@ def earlier(**updates):
                      image="sha256:verified", recipe={"cwd":"suite"},
                      spec={"image_tag":"paper2run-1234567812345678:latest",
                            "experiment_name":"other"}),**updates)
+
+
+def test_environment_preview_uses_only_recorded_build_fields(tmp_path):
+    batch = "a" * 32
+    folder = tmp_path / "runs" / batch[:12] / "environment"
+    folder.mkdir(parents=True)
+    assert env.build_summary(tmp_path, batch) is None
+    assert env.build_summary(tmp_path, "../invalid") is None
+    tag = "paper2run-1234567812345678:latest"
+    receipt = folder / "build_result.json"
+    receipt.write_text(json.dumps(dict(image_tag=tag, status="success", duration_seconds=12.35,
+                                       log_path="private.log")), encoding="utf8")
+    assert env.build_summary(tmp_path, batch)["pins"] == []
+    (folder / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nENV KEY=private\n"
+        "RUN python -m pip install \\\n    --index-url https://example.org 'simple==2.0'\n",
+        encoding="utf8",
+    )
+    assert env.build_summary(tmp_path, batch) == dict(
+        tag=tag, base="python:3.12-slim", success=True, seconds=12.3, pins=["simple==2.0"]
+    )
+    receipt.write_text("{", encoding="utf8")
+    assert env.build_summary(tmp_path, batch) is None
 
 
 def test_candidates_skip_stale_and_unknown():

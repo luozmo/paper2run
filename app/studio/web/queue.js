@@ -92,7 +92,7 @@ function resultDetails(j, r, c, canRestart) {
       ${findings ? '<small>AI 解读</small>'+findings : ""}
       ${measures.map(measure).join("")}
       ${mismatched.length ? `<p>实测与论文使用的单位不同，以下项目未计算差值：${esc(mismatched.map(t=>t.name).join("、"))}</p>` : ""}
-      ${missing.length && r.status === "done" ? `<p>未取得的论文指标：${esc(missing.map(t=>t.name).join("、"))}</p>` : ""}
+      ${missing.length && !findings && !r.evidence_gap && r.status === "done" ? `<p>尚未按名称匹配的论文指标：${esc(missing.map(t=>t.name).join("、"))}</p>` : ""}
       ${files ? '<h3>实验产出</h3><div class="result-files">'+files+'</div>' : ""}
       ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
       <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}">
@@ -125,14 +125,21 @@ export function hasResults(q) {
   return q.rows.some(r => r.runs.length) || q.history.some(r => r.runs.length);
 }
 
-export function experimentResults(j) {
+function coverage(r) {
+  if (r.status !== "done") return "部分结果";
+  if (r.evidence_gap && !r.measurements?.length) return "缺少目标结果";
+  if (r.quick) return "已运行一次";
+  return r.evidence_gap ? "部分结果" : "已完成";
+}
+
+export function experimentResults(j, connection) {
   const {rows, history} = j.queue;
   const current = rows.filter(r => r.runs.length);
   const previous = history.filter(r => r.runs.length);
   const items = new Set([...current, ...previous].map(r => r.id));
   function entry(r, index) {
     const c = j.plan.experiment_candidates.find(c => c.candidate_id === r.id) || j.plan;
-    const label = r.status === "done" ? (r.quick ? "已运行一次" : "已完成") : "部分结果";
+    const label = coverage(r);
     return `<details class="queue-item queue-complete" data-expand="report-${esc(r.batch || r.id)}" ${index === 0 ? "open" : ""}>
       <summary class="queue-line"><strong>${esc(c.experiment_name)}</strong>
         <span class="queue-status">${label}</span>
@@ -142,17 +149,26 @@ export function experimentResults(j) {
     </details>`;
   }
   return `<section class="queue results-page">
-    <div class="spread"><h2>复现结果</h2><span>${items.size} 项实验有结果</span></div>
-    ${downloads(j)}
+    <div class="spread"><h2>复现结果</h2><span>${items.size} 项实验有运行记录</span></div>
+    ${downloads(j, connection)}
     ${current.map(entry).join("")}
     ${previous.length ? '<h3>历史运行记录</h3>' + previous.map((r,i) => entry(r,i+current.length)).join("") : ""}
   </section>`;
 }
 
-function downloads(j) {
+function downloads(j, connection) {
+  const q = j.queue;
+  const word = q.report_ready
+    ? `<a href="/api/jobs/${esc(j.id)}/export/report" class="link" download>${icon("download")}完整复现报告（Word）</a>`
+    : j.status === "running" || j.status === "stopping"
+      ? `<span role="status">${j.stage === "复现报告" ? "AI 正在撰写复现报告…" : "本轮运行结束后生成报告"}</span>`
+      : connection
+        ? `<button class="link" data-click="queue-report" data-service="${esc(connection.revision)}">${icon("rotate-ccw")}${q.report_error ? "重试撰写报告" : "用 AI 撰写报告"}</button>`
+        : `<a class="link" href="#/settings/${esc(j.id)}/experiments">连接模型撰写报告</a>`;
   return `<div class="result-downloads">
-    <a href="/api/jobs/${esc(j.id)}/export/report" class="link" download>${icon("download")}完整复现报告（Word）</a>
-    <a href="/api/jobs/${esc(j.id)}/export/data" class="link" download>${icon("download")}复现实验数据（ZIP）</a></div>`;
+    ${word}
+    <a href="/api/jobs/${esc(j.id)}/export/data" class="link" download>${icon("download")}复现实验数据（ZIP）</a></div>
+    ${!q.report_ready && q.report_error ? `<p role="alert" class="queue-warning">${esc(q.report_error)}</p>` : ""}`;
 }
 
 export function experimentQueue(j, connection) {
@@ -186,7 +202,7 @@ export function experimentQueue(j, connection) {
     const waiting = needSetup && !history;
     const progress = !p.internal && p.known && p.count > 1 && (r.runs.length || active)
       ? `<small>${r.runs.length} / ${p.count} 次</small>` : "";
-    const status = `<span class="queue-status">${r.quick && r.status==="done" ? "已运行一次" : state}${r.quick?"":progress}</span>`;
+    const status = `<span class="queue-status">${r.status==="done" ? coverage(r) : state}${r.quick?"":progress}</span>`;
     const name = esc(c.experiment_name);
     if (r.status === "done" && r.runs.length) {
       return `<details class="queue-item queue-complete" data-expand="result-${esc(r.batch || r.id)}">
@@ -205,6 +221,11 @@ export function experimentQueue(j, connection) {
       </div>
       ${r.agent_progress ? `<p class="agent-progress"><strong>AI 进展</strong> ${esc(r.agent_progress)}</p>` : ""}
       ${!previousSetup && r.reason ? `<p class="queue-warning">${esc(r.reason)}</p>` : ""}
+      ${r.failure ? `<details class="queue-error" data-expand="failure-${esc(r.id)}">
+        <summary>失败详情 ${icon("chevron-down")}</summary>
+        <p>${esc(r.failure.stage)} · ${esc(r.failure.kind)}</p>
+        ${r.failure.diagnostic ? `<p>${esc(r.failure.diagnostic)}</p>` : ""}
+      </details>` : ""}
       ${r.timeout_report ? `<p class="agent-progress"><strong>AI 分析</strong> ${esc(r.timeout_report)}</p>` : ""}
       ${r.runs.length ? `<details data-expand="result-${esc(r.batch || r.id)}"><summary>查看已有结果 ${icon("chevron-down")}</summary>${results(r,c,history)}</details>` : ""}
     </div>`;

@@ -154,6 +154,7 @@ def new_queue(state, keys, restart=False, mode=None):
             row["quick"] = mode == "once" and not rule["internal"] and rule["count"] > 1
         row.update(status="pending", current=None, reason="", agent_progress="")
         row.pop("timeout_report", None)
+        row.pop("failure", None)
         order.append(key)
     if not order:
         raise ValueError("所选实验已经完成，可在详情中选择重新运行。")
@@ -179,7 +180,7 @@ def _build_issue(job, row):
     return ""
 
 
-def view(state, job=None):
+def view(state, job=None, *, include_builds=False):
     if (
         state.get("source") not in {"pdf", "dsh"}
     ):
@@ -240,8 +241,6 @@ def view(state, job=None):
         if row.get("runs"):
             visible.setdefault("measurements", findings.legacy_measurements(row, items(plan)[key]))
             visible["verdict"] = findings.comparisons({**row,**visible}, items(plan)[key])
-        if job and row.get("status") == "failed" and row.get("reason") == "无法完成该项，请核对数据或环境后继续。":
-            visible["reason"] = _build_issue(job, row) or row["reason"]
         result["rows"].append(visible)
     for row in queue.get("history", []):
         visible = public_row(row)
@@ -250,6 +249,37 @@ def view(state, job=None):
             visible.setdefault("measurements", findings.legacy_measurements(row,item))
             visible["verdict"] = findings.comparisons({**row,**visible},item)
         result["history"].append(visible)
+    from . import manuscript
+    candidates = items(plan)
+    for item in result["rows"] + result["history"]:
+        if not item.get("runs"):
+            continue
+        candidate = candidates.get(item["id"], {})
+        targets = ([candidate["metric"]] if candidate.get("metric") else []) + candidate.get("metrics", [])
+        units = {t["name"]: t.get("unit") or "" for t in targets}
+        item["runs"] = [dict(run, measurements=list(findings.observed(run["measurements"], units)))
+                        if run.get("measurements") else run for run in item["runs"]]
+        if item.get("measurements") and any(run.get("measurements") for run in item["runs"]):
+            keys = {(m["name"], m.get("unit") or "") for run in item["runs"] for m in run.get("measurements", [])}
+            kept = {i: m for i, m in enumerate(item["measurements"]) if (m["name"], m.get("unit") or "") in keys}
+            remap = {old: new for new, old in enumerate(kept)}
+            item["measurements"] = list(kept.values())
+            item["sections"] = [dict(s, metrics=[remap[i] for i in s.get("metrics", []) if i in remap])
+                                for s in item.get("sections", [])]
+    draft = manuscript.current(state)
+    result["report_ready"] = bool(draft)
+    result["report_error"] = state.get("report_error", "")
+    if draft:
+        gaps = {row.get("batch"): draft["gaps"].get(f"G{i}")
+                for i, (_, row) in enumerate(manuscript.records(state), 1)}
+        for item in result["rows"] + result["history"]:
+            if gap := gaps.get(item.get("batch")):
+                item["evidence_gap"] = gap
+                item["verdict"] = gap
+    if include_builds and job:
+        for item in result["rows"] + result["history"]:
+            if build := environments.build_summary(job.workspace, item.get("batch")):
+                item["build"] = build
     return result
 
 
@@ -261,6 +291,7 @@ def public_row(row):
             "batch",
             "status",
             "reason",
+            "failure",
             "agent_progress",
             "timeout_report",
             "runs",
@@ -275,6 +306,9 @@ def public_row(row):
         )
         if k in row
     }
+    tag = (row.get("spec") or {}).get("image_tag")
+    if row.get("managed") and isinstance(tag, str) and re.fullmatch(r"paper2run-[a-f0-9]{16}:latest", tag):
+        visible["image_tag"] = tag
     return visible
 
 
@@ -297,6 +331,19 @@ def command(jobs, job, setup, body):
             job.update(queue=dict(state["queue"], pause=True))
             return
         jobs.require_idle()
+        if action == "report":
+            from . import manuscript
+            from .provision.model_support import compat, service
+            if not any(manuscript.records(state)):
+                raise Conflict("暂无可用于撰写报告的运行记录。")
+            if manuscript.current(state):
+                return
+            connection = service.checked(body.get("service_revision"))
+            runner = compat.runner(connection)
+            job._save(status="running", stage="复现报告", report_error="",
+                      consent=connection.revision, service_label=connection.label)
+            job.launch(lambda j: manuscript.write(j, runner))
+            return
         if action == "remove":
             keys = body.get("ids")
             if (displayed["phase"] != "paused" or not isinstance(keys, list)
@@ -358,6 +405,7 @@ class Experiment(Job):
                         "source",
                         "title",
                         "checkout",
+                        "commit",
                         "repository",
                         "folder",
                         "consent",
@@ -463,6 +511,7 @@ def drive(job, setup, agent=None, context=None):
         if queue["pause"]:
             break
         child = None
+        phase = "环境预检"
         completed = len(row["runs"])
         try:
             with budget.experiment(job.current, job.state.get("experiment_minutes", budget.DEFAULT_MINUTES)):
@@ -477,12 +526,14 @@ def drive(job, setup, agent=None, context=None):
                         row["status"] = "paused"
                         break
                     job.update(stage="实验执行")
+                phase = "实验选择"
                 plan = (
                     team.cli._select_reproduction_candidate(base, key)
                     if base.experiment_candidates
                     else base
                 )
                 if job.state.get("experiment_notes", {}).get(key, {}).get("needs_detail"):
+                    phase = "单项方案"
                     plan = team.prepare_selected(job, agent, context, plan)
                     base = plan
                     rule = job.state["experiment_notes"][key]["repetitions"]
@@ -490,6 +541,7 @@ def drive(job, setup, agent=None, context=None):
                     row["quick"] = (row.get("mode") == "once" and not rule["internal"]
                                     and row["policy"]["count"] > 1)
                     _save_queue(job, queue)
+                phase = "仓库核对"
                 child = Experiment(job, row, plan, agent)
                 repo, receipt = repository.verify(
                     child, selected=plan.repository_url, expected=context.repository_path
@@ -497,6 +549,7 @@ def drive(job, setup, agent=None, context=None):
                 if row.get("revision", receipt["revision"]) != receipt["revision"]:
                     raise ValueError("代码版本已变，请重新运行这组实验。")
                 row["revision"] = receipt["revision"]
+                phase = "环境准备"
                 _run_item(job, child, plan, context, setup, agent, queue, row)
         except HumanReviewCancelled:
             raise
@@ -521,12 +574,15 @@ def drive(job, setup, agent=None, context=None):
             if not row.get("timeout_report") and facts["latest_error"]:
                 row["reason"] += "最近的错误：" + facts["latest_error"]
         except Exception as exc:
-            row.update(
-                status="failed",
-                current=None,
-                reason=_build_issue(job, row) or reader.plain(str(exc), 180)
-                or "无法完成该项，请核对数据或环境后继续。",
-            )
+            from .experiment_errors import describe
+            if getattr(child, "session", None):
+                phase = "结果整理" if len(row["runs"]) > completed and not row.get("current") else "实验执行"
+            failure = describe(exc, phase)
+            if phase == "环境准备":
+                failure["message"] = _build_issue(job, row) or failure["message"]
+            reason = phase + "失败。" + failure["message"]
+            row.update(status="failed", current=None, reason=reason, failure=failure, agent_progress="")
+            job.log(phase, reason)
         _save_queue(job, queue)
         if queue["pause"]:
             break
@@ -536,6 +592,9 @@ def drive(job, setup, agent=None, context=None):
     from .reading import publish
 
     publish(job, context.report, base, job.state.get("experiment_notes"))
+    if agent and job.state.get("consent") and any(r.get("runs") for r in queue["rows"].values()):
+        from . import manuscript
+        manuscript.write(job, getattr(agent, "_runner", None))
     job.log("实验执行" if paused else "结果", "已保存实验进度。")
 
 

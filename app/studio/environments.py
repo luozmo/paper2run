@@ -95,6 +95,47 @@ def check_failure(result, folder):
         raise EnvironmentBlocked("Docker 无法写入实验环境，已停止构建。请检查磁盘空间和 Docker 状态后继续。")
 
 
+def build_summary(workspace, batch):
+    """Read only public build evidence from this experiment's own directory."""
+    if not re.fullmatch(r"[0-9a-f]{32}", str(batch)):
+        return None
+    folder = workspace / "runs" / batch[:12] / "environment"
+
+    def read(name):
+        file = folder / name
+        if file.resolve() != file.absolute() or not file.is_file() or file.stat().st_size > 128 * 1024:
+            return ""
+        return file.read_text(encoding="utf8")
+
+    try:
+        receipt = json.loads(read("build_result.json"))
+        if not isinstance(receipt, dict):
+            return None
+        tag = receipt.get("image_tag")
+        if not isinstance(tag, str) or not re.fullmatch(r"paper2run-[a-f0-9]{16}:latest", tag):
+            return None
+        record = {"tag": tag, "success": receipt.get("status") == "success"}
+        duration = receipt.get("duration_seconds")
+        if isinstance(duration, (float, int)) and 0 <= duration < 10**7:
+            record["seconds"] = round(duration, 1)
+        # Never send raw commands, build arguments, package URLs or logs to the UI.
+        dockerfile = read("Dockerfile").replace("\\\n", " ")
+        base = re.search(r"^FROM\s+([\w./:+@-]+)", dockerfile, re.M | re.I)
+        if base:
+            record["base"] = base[1]
+        pins = []
+        for line in dockerfile.splitlines():
+            if re.match(r"^RUN\s+", line, re.I) and "pip install" in line:
+                for word in line.split():
+                    pin = word.strip("'\"")
+                    if re.fullmatch(r"[\w.-]+==[0-9][\w.+-]*", pin) and pin not in pins:
+                        pins.append(pin)
+        record["pins"] = pins
+        return record
+    except (ValueError, OSError, RuntimeError, RecursionError):
+        return None
+
+
 def candidates(parent, row, inspect):
     """Only reuse a verified local image, never pull here or copy other inputs."""
     queue=parent.state.get("queue") or {}

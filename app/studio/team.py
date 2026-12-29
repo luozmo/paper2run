@@ -139,7 +139,8 @@ def prepare_selected(job, agent, context, plan):
     job.log("复现计划", f"正在核实 {plan.experiment_name} 的数据、步骤和预期产出。")
     text = "\n\n".join(page.text for page in load_pdf(job.directory / "paper.pdf").pages)
     folder = job.workspace / "planning"
-    plan, hints = reader.detail(agent, context.report, text, plan, folder)
+    plan, hints = reader.detail(agent, context.report, text, plan, folder,
+                                feedback=lambda issue: job.log("复现计划", "正在请模型修正。" + issue))
     item = next(c for c in plan.experiment_candidates if c.candidate_id == key)
     note = dict(notes[key], needs_detail=False)
     previous = note.get("repetitions") or {}

@@ -92,6 +92,18 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert limit.input_value() == "60"
         assert limit.locator("option").count() == 5
         limit.select_option("10")
+        if scenario == "single":
+            boxes.first.uncheck()
+            boxes.last.check()
+            page.locator('.pipeline a[href$="/analysis"]').click()
+            page.locator(".reader").wait_for()
+            assert not page.locator("[data-action=approve]").count()
+            page.locator(".pipeline li").nth(1).locator("a").click()
+            boxes.first.wait_for()
+            assert not boxes.first.is_checked() and boxes.last.is_checked()
+            assert limit.input_value() == "10"
+            boxes.last.uncheck()
+            boxes.first.check()
         import json
         replies.extend([json.dumps(dict(
             metrics=[], expected_outputs=["图表"], steps=[dict(id="1",goal="test")],
@@ -128,6 +140,17 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             row.update(runs=[dict(value=76.54, unit="%")], summary=dict(value=76.54),
                        verdict="实验条件需要核实")
         monkeypatch.setattr(queueing, "_run_item", run_item)
+        from app.studio import manuscript
+        original_write = manuscript.write
+        def write_report(job, runner):
+            def author(prompt, workspace, session_id):
+                assert prompt.startswith("PAPER_REPRODUCTION_MANUSCRIPT")
+                groups = list(json.loads(prompt.splitlines()[-1])["groups"])
+                return json.dumps(dict(title="复现实验", abstract="单次运行", conclusion="整体发现",
+                                       sections=[dict(heading="比较", paragraphs=["单次记录"], groups=groups)],
+                                       gaps={}))
+            original_write(job, author)
+        monkeypatch.setattr(manuscript, "write", write_report)
         assert not page.locator(".ai-budget, #paper-limit, #item-limit").count()
         page.locator("[data-click=queue-all]").click()
         if scenario=="midrun":
@@ -140,6 +163,10 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
                 assert "第 1 项，共" not in page.locator(".queue").inner_text()
                 assert page.locator(".queue-order li").count()==2
                 version=session.job.snapshot()["version"]
+                page.locator('.pipeline a[href$="/plan"]').click()
+                page.locator(".plan-record").first.wait_for()
+                assert page.locator(".pipeline li").nth(3).locator("i").count() == 1
+                assert not page.locator("[data-action=approve], [name=candidate]").count()
                 results_link.click()
                 results_page.wait_for()
                 assert results_page.locator(".queue-item").count() == 1
@@ -243,6 +270,15 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert limit.input_value() == "120"
         picks.first.check()
         limit.select_option("30")
+        page.locator('.pipeline a[href$="/environment"]').click()
+        page.locator(".environment-page").wait_for()
+        page.locator('.pipeline a[href$="/plan"]').click()
+        page.locator(".plan-record").first.wait_for()
+        assert page.locator(".plan-record").count() == 2
+        assert not page.locator(".work button, .work input[type=checkbox]").count()
+        run_link.click()
+        start.wait_for()
+        assert picks.first.is_checked() and limit.input_value() == "30"
         results_link.click()
         results_page.wait_for()
         assert results_page.locator(".queue-item").count() == 1
@@ -280,7 +316,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         from docx import Document
         with page.expect_download() as report:
             page.locator(".result-downloads a").first.click()
-        assert any("共 2 项实验" in p.text for p in Document(report.value.path()).paragraphs)
+        assert any("整体发现" in p.text for p in Document(report.value.path()).paragraphs)
         with page.expect_download() as bundle:
             page.locator(".result-downloads a").last.click()
         with zipfile.ZipFile(bundle.value.path()) as archive:

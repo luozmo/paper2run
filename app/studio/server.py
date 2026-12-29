@@ -337,7 +337,8 @@ class Handler(BaseHTTPRequestHandler):
                     from .reader import display
 
                     from .queueing import view
-                    return self.respond({**display(snapshot), "queue": view(snapshot, job), "files": list(files)})
+                    queue = view(snapshot, job, include_builds=urlsplit(self.path).query == "view=environment")
+                    return self.respond({**display(snapshot), "queue": queue, "files": list(files)})
                 if match[2] == "diagnostics":
                     return self.send_bytes(
                         recovery.export(job),

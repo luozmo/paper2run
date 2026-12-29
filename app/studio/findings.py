@@ -133,6 +133,25 @@ def record(readings, outputs, extra=None, **meta):
     return dict(meta, measurements=points, files=outputs)
 
 
+def observed(points, targets):
+    """An output parser may have assigned one reading to several plan targets."""
+    for point in points:
+        name, unit = point["name"], point.get("unit") or ""
+        if not point.get("derived") and name in targets:
+            if unit != targets[name]:
+                continue
+            # A rounded, repeated parser match is not independent evidence for two targets.
+            repeated = any(other is not point and not other.get("derived")
+                           and other.get("value") == point["value"]
+                           and (other.get("unit") or "") == unit
+                           and targets.get(other["name"]) != unit for other in points)
+            if repeated and any(other.get("derived") and (other.get("unit") or "") == unit
+                                and math.isclose(other["value"], point["value"], abs_tol=0.005)
+                                for other in points):
+                continue
+        yield point
+
+
 def collect(row, plan):
     from .queueing import summary
 
@@ -148,7 +167,7 @@ def collect(row, plan):
                     unit=run.get("unit") or "",
                 )
             ]
-        for point in points or []:
+        for point in observed(points or [], {m.name: m.unit or "" for m in plan.targets}):
             name, unit = point["name"], point["unit"]
             group = groups.setdefault((name, unit), [None] * len(runs))
             group[index] = point["value"]

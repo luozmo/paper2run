@@ -31,17 +31,12 @@ function rows(pairs) {
     .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`)
     .join("")}</dl>`;
 }
-function item(j, c, checked, count) {
+function item(j, c, checked, count, readOnly) {
   const x = describe(j, c);
   const subject = [c.dataset].filter(Boolean).join(" · ");
-  return `<div class="experiment-row">
- <label class="experiment-pick"><input type="${j.queue ? "checkbox" : "radio"}" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
-  <span><strong>${esc(c.experiment_name)}</strong>
-    <span class="study-purpose">${esc(x.question)}${subject ? ` · ${esc(subject)}` : ""}</span>
-  </span></label>
-  <div class="experiment-controls">
-    <details class="experiment-more"><summary>实验说明 ${icon("chevron-down")}</summary>
-      ${rows([
+  const heading = `<span><strong>${esc(c.experiment_name)}</strong>
+    <span class="study-purpose">${esc(x.question)}${subject ? ` · ${esc(subject)}` : ""}</span></span>`;
+  const info = rows([
         ["验证内容", x.question],
         ["预期产出", x.outputs],
         ["数据", x.dataset],
@@ -54,14 +49,22 @@ function item(j, c, checked, count) {
           "结果比较",
           !x.goal ? "" : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
         ],
-      ])}
+      ]);
+  if (readOnly) return `<details class="experiment-row plan-record" data-expand="plan-${esc(c.candidate_id)}">
+    <summary><span class="experiment-pick">${heading}</span>${icon("chevron-down")}</summary>${info}</details>`;
+  return `<div class="experiment-row">
+ <label class="experiment-pick"><input type="${j.queue ? "checkbox" : "radio"}" name="candidate" value="${esc(c.candidate_id)}" ${checked ? "checked" : ""}>
+  ${heading}</label>
+  <div class="experiment-controls">
+    <details class="experiment-more"><summary>实验说明 ${icon("chevron-down")}</summary>
+      ${info}
     </details>
     ${count > 1 ? `<label class="compare-check"><input type="checkbox" name="compare" value="${esc(c.candidate_id)}" aria-label="比较 ${esc(c.experiment_name)}">对比</label>` : ""}
   </div>
  </div>`;
 }
 
-export function experimentChoices(j, btn) {
+export function experimentChoices(j, btn, readOnly = false) {
   const p = j.plan,
     list = options(j);
   const checked =
@@ -72,14 +75,15 @@ export function experimentChoices(j, btn) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(c);
   }
-  const editable = j.prompt.actions.includes("revise");
+  const editable = !readOnly && j.prompt.actions.includes("revise");
   const commit =
     j.source === "import" ? "保存所选计划" : "开始复现";
   const effect =
     j.source === "import"
       ? "只保存选择，不执行"
       : "自动准备实验环境、核对数据并运行。使用本机计算资源，可随时停止。";
-  return `<div class="spread exp-top"><h2>选择实验</h2>
+  const listView = `<div class="spread exp-top"><h2>${readOnly ? "复现计划" : "选择实验"}</h2>
+ ${readOnly ? `<span>共 ${list.length} 项实验</span>` : ""}
  ${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
  ${
    list.length > 3
@@ -94,11 +98,12 @@ export function experimentChoices(j, btn) {
        candidates,
      ]) => `<section class="experiment-group" data-purpose="${esc(name)}">
  ${groups.size > 1 ? `<h3>${esc(name)} <small>${candidates.length}</small></h3>` : ""}
- ${candidates.map((c) => item(j, c, c.candidate_id === checked.candidate_id, list.length)).join("")}</section>`,
+ ${candidates.map((c) => item(j, c, c.candidate_id === checked.candidate_id, list.length, readOnly)).join("")}</section>`,
    )
    .join("")}
- <p class="empty" id="no-experiment" hidden>没有匹配的实验，请调整搜索条件。</p></div>
- <div class="experiment-decision">
+ <p class="empty" id="no-experiment" hidden>没有匹配的实验，请调整搜索条件。</p></div>`;
+  if (readOnly) return listView;
+  return listView + `<div class="experiment-decision">
  ${j.queue ? runMode(j.queue.rows, j.queue.experiment_minutes) : ""}
  <div id="comparison-bar" hidden><span></span><button class="link" type="button" id="compare-now">并排对比 ${icon("arrow-right")}</button><button type="button" id="clear-comparison" class="link">清空</button></div>
  ${j.queue ? `<div class="experiment-run">
@@ -132,15 +137,16 @@ export function bindExperiments(j) {
       for (const row of group.querySelectorAll(".experiment-row")) {
         row.hidden =
           !match ||
-          !row
-            .querySelector(".experiment-pick")
-            .textContent.toLowerCase()
-            .includes(q);
+          !row.textContent.toLowerCase().includes(q);
         if (!row.hidden) hits++;
       }
-      group.hidden = !group.querySelector(".experiment-row:not([hidden])");
+      const visible = group.querySelectorAll(".experiment-row:not([hidden])").length;
+      group.hidden = visible === 0;
+      const count = group.querySelector("h3 small");
+      if (count) count.textContent = visible;
     }
     document.querySelector("#no-experiment").hidden = hits > 0;
+    if (!decision) return;
     if (j.queue) {
       const selection = list.querySelectorAll("[name=candidate]:checked");
       const n = selection.length;
@@ -170,6 +176,7 @@ export function bindExperiments(j) {
   };
   query?.addEventListener("input", filter);
   focus?.addEventListener("change", filter);
+  if (!decision) return;
   const controls = [...list.querySelectorAll("[name=compare]")];
   const bar = document.querySelector("#comparison-bar");
   const compare = document.querySelector("#compare-now");

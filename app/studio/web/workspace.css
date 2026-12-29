@@ -112,12 +112,29 @@
   padding: 0;
 }
 .pipeline li {
+  position: relative;
   color: var(--muted);
   display: flex;
   gap: 6px;
   align-items: center;
   font-size: 13px;
 }
+.pipeline i {
+  position: absolute;
+  left: auto;
+  right: -10px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2361ba;
+}
+.environment-page { padding: 20px 0; overflow-wrap: anywhere; }
+.environment-record { padding: 18px 0; border-top: 1px solid var(--line); }
+.environment-record h3 { margin: 0; font-size: 16px; }
+.environment-record ul { margin: 10px 0 0; padding-left: 20px; }
+.environment-page small, .environment-record span { font-size: 14px; color: var(--muted); }
+.environment-page p, .environment-record li { font-size: 14px; margin: 6px 0; }
+.environment-page .spread { flex-wrap: wrap; }
 .pipeline a {
   display: inherit;
   align-items: center;
@@ -235,6 +252,7 @@
     justify-items: center;
     gap: 4px;
   }
+  .pipeline i { top: 2px; right: 3px; }
   .pipeline li + li:before,
   .next {
     display: none;

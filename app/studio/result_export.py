@@ -1,5 +1,4 @@
-"""Snapshot downloads for the paper workspace. Never export prompts or credentials."""
-
+"""Render the reviewed manuscript and its evidence without contacting a provider."""
 import csv
 import io
 import json
@@ -7,274 +6,188 @@ import re
 import zipfile
 
 from docx import Document
-from docx.shared import Pt, RGBColor, Inches
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 
-from . import findings, queueing
-from .reader import plain
+from . import findings, manuscript
+from .jobs import Conflict
 
 
 def _text(value):
-    return re.sub(
-        r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value if value is not None else "")
-    )
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value))
 
 
 def _cell(value):
-    v = _text(value)
-    if isinstance(value, str) and v.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + v
-    return v
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + _text(value)
+    return "" if value is None else _text(value)
 
 
-def _table(doc, headers, rows):
-    t = doc.add_table(rows=0, cols=len(headers))
-    t.style = "Light Shading Accent 1"
-    for values in [headers, *rows]:
-        cells = t.add_row().cells
-        for cell, value in zip(cells, values):
-            cell.text = _text(value)
-    return t
+def _value(point):
+    if not point or point.get("value") is None:
+        return "—"
+    unit = {"s": "秒", "x": "倍"}.get(point.get("unit"), point.get("unit") or "")
+    value = point["value"]
+    shown = f"{value:.4f}".rstrip("0").rstrip(".") if abs(value) >= .0001 else f"{value:.4g}"
+    return shown + unit
+
+
+def _table(doc, headers, rows, widths, numeric=True):
+    table = doc.add_table(rows=0, cols=len(headers))
+    table.autofit = False
+    table.style = "Light Shading Accent 1"
+    for column, width in zip(table.columns, widths):
+        column.width = Inches(width)
+    for n, values in enumerate([headers, *rows]):
+        row = table.add_row()
+        props = row._tr.get_or_add_trPr()
+        props.append(OxmlElement("w:cantSplit"))
+        if not n:
+            props.append(OxmlElement("w:tblHeader"))
+        for col, (cell, value, width) in enumerate(zip(row.cells, values, widths)):
+            cell.width = Inches(width)
+            p = cell.paragraphs[0]
+            p.paragraph_format.keep_with_next = n == 0
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(4)
+            if col and numeric:
+                p.alignment = 2
+            p.add_run(_text(value)).font.size = Pt(10)
+
+
+def _document():
+    doc = Document()
+    page = doc.sections[0]
+    page.left_margin = page.right_margin = Inches(1)
+    page.top_margin = page.bottom_margin = Inches(.9)
+    for name, size in (("Normal", 11), ("Title", 19), ("Heading 1", 15), ("Caption", 10)):
+        style = doc.styles[name]
+        style.font.name = "Calibri"
+        style.font.size = Pt(size)
+        fonts = style._element.rPr.rFonts
+        fonts.set(qn("w:eastAsia"), "Microsoft YaHei")
+        fonts.attrib.pop(qn("w:eastAsiaTheme"), None)
+        style.font.color.rgb = RGBColor.from_string("163F38" if name != "Normal" else "192A30")
+        style.paragraph_format.widow_control = True
+    doc.styles["Normal"].paragraph_format.line_spacing = 1.14
+    doc.styles["Normal"].paragraph_format.space_after = Pt(6)
+    footer = page.footer.paragraphs[0]
+    footer.alignment = 2
+    footer.add_run("Paper2Run    ").font.size = Pt(9)
+    number = OxmlElement("w:fldSimple")
+    number.set(qn("w:instr"), "PAGE")
+    footer._p.append(number)
+    return doc
+
+
+def _report(state, groups, draft, attachments):
+    doc = _document()
+    values, pictures = manuscript.catalog(groups)
+    heading = _text(draft["title"])
+    if len(heading) > 24 and "：" in heading:
+        heading = heading.replace("：", "\n", 1)
+    doc.add_heading(heading, 0)
+    doc.add_paragraph(_text(state["title"])).paragraph_format.keep_with_next = True
+    doc.add_paragraph(_text(draft["abstract"]))
+    figure = 0
+    for section in draft["sections"]:
+        doc.add_heading(_text(section["heading"]), 1)
+        for paragraph in section["paragraphs"]:
+            doc.add_paragraph(_text(paragraph))
+        if section["table"]:
+            rows = [(label, _value(values[actual]), _value(values.get(ref)))
+                    for label, actual, ref in section["table"]]
+            _table(doc, ["测量项目", "本次实测", "论文报告值"], rows, [3.8, 1.35, 1.35])
+        for key, caption in section["figures"]:
+            locator = pictures.get(key)
+            if locator is None or locator not in attachments:
+                raise Conflict("报告引用的图片已缺失或发生变化，请核对实验数据。")
+            content = attachments[locator]
+            try:
+                shape = doc.add_picture(io.BytesIO(content), width=Inches(5.9))
+            except Exception:
+                raise Conflict("实验图片无法嵌入 Word，请核对实验数据包。") from None
+            if shape.height > Inches(3.5):
+                shape.width = int(shape.width * Inches(3.5) / shape.height)
+                shape.height = Inches(3.5)
+            p = doc.paragraphs[-1]
+            p.alignment = 1
+            p.paragraph_format.keep_with_next = True
+            figure += 1
+            doc.add_paragraph(f"图 {figure}　{_text(caption)}", "Caption").alignment = 1
+    doc.add_heading("综合结论", 1)
+    doc.add_paragraph(_text(draft["conclusion"]))
+    doc.add_heading("运行证据索引", 1)
+    checkout = state.get("checkout") or {}
+    if checkout.get("project"):
+        doc.add_paragraph(f'{checkout["project"]}　{checkout.get("revision", "")[:12]}')
+    rows = []
+    for key, group in groups.items():
+        files = [f for run in group["runs"] for f in run["files"]]
+        available = sum(not f.get("missing") for f in files)
+        name = group["experiment"]
+        if group["group"] == "历史":
+            name += "（历史）"
+        rows.append((key, name, len(group["runs"]), f"{available}/{len(files)}" if files else "—"))
+    _table(doc, ["组别", "实验", "记录数", "附件收录"], rows, [.65, 3.85, .9, 1.1], False)
+    missing = [f"{key}/{f['name']}" for key, group in groups.items()
+               for run in group["runs"] for f in run["files"] if f.get("missing")]
+    if missing:
+        doc.add_paragraph("未收录的附件包括 " + "、".join(missing))
+    stream = io.BytesIO()
+    doc.save(stream)
+    return stream.getvalue()
+
+
+def _bundle(state, groups, draft, attachments):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(["组别", "实验", "数据集", "运行序号", "随机种子", "运行方案", "指标", "实测值", "单位", "证据编号"])
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for key, group in groups.items():
+            for i, run in enumerate(group["runs"]):
+                for n, point in enumerate(run["points"], 1):
+                    writer.writerow([_cell(x) for x in [
+                        key, group["experiment"], group["dataset"], i + 1, run["seed"],
+                        run["method"], point["name"], point["value"], point["unit"],
+                        f"{key}.R{i+1}.M{n}",
+                    ]])
+                for j, file in enumerate(run["files"]):
+                    if (key, i, j) in attachments:
+                        name = re.sub(r"[^\w.-]", "_", file["name"])
+                        file["path"] = f"outputs/{key}/{i+1}/{j+1}-{name}"
+                        z.writestr(file["path"], attachments[key, i, j])
+        z.writestr("measurements.csv", stream.getvalue().encode("utf-8-sig"))
+        z.writestr("experiments.json", json.dumps(dict(
+            title=state.get("title"), revision=(state.get("checkout") or {}).get("revision"),
+            experiments=groups, manuscript=draft,
+        ), ensure_ascii=False, indent=2))
+        z.writestr("说明.txt", "组别对应报告末尾的运行证据索引。measurements.csv 保存逐次实测值。"
+                   "experiments.json 保存论文参考、方法、证据、附件校验值和报告原稿。"
+                   "R 表示运行序号，M 表示测量序号，P 表示论文指标，F 表示附件，均从 1 开始。"
+                   "outputs 收录校验通过的实验产出，missing 标记缺失或校验失败。原始数据集不重复打包。")
+    return out.getvalue()
 
 
 def export(job, mode):
     state = job.snapshot()
-    queue = queueing.view(state, job)
-    if not queue:
+    draft = manuscript.current(state)
+    if mode == "report" and not draft:
+        raise Conflict("复现报告尚未生成，可先下载实验数据。")
+    groups = manuscript.evidence(job, state)
+    if not groups:
         raise KeyError()
-    candidates = queueing.items(state["plan"])
-    title = plain(state.get("title") or state["plan"].get("paper_title"), 300)
-    doc = Document()
-    for style in ("Normal", "Title", "Heading 1", "Heading 2"):
-        font = doc.styles[style].font
-        font.name = "Calibri"
-        doc.styles[style]._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
-        if style == "Normal":
-            font.size = Pt(10)
-        else:
-            font.color.rgb = RGBColor.from_string("095C4C")
-    doc.add_heading("论文复现报告", 0)
-    doc.add_paragraph(title)
-    doc.add_paragraph("记录更新于 " + _text(state.get("updated")))
-    completed = sum(row["status"] == "done" for row in queue["rows"])
-    count = sum(len(row["runs"]) for row in queue["rows"])
-    doc.add_paragraph(
-        f"共 {len(queue['rows'])} 项实验，已完成 {completed} 项，当前各组共保存 {count} 次运行。"
-    )
-    checkout = state.get("checkout") or {}
-    if checkout.get("project"):
-        doc.add_paragraph(
-            "代码仓库  "
-            + _text(checkout["project"])
-            + "    版本  "
-            + _text(checkout.get("revision", ""))[:12]
-        )
-    doc.add_paragraph(
-        "单次结果与多次平均值分开记录。运行完成表示取得了实验产出，数值差异按相同单位计算。"
-    )
-    stream = io.StringIO()
-    writer = csv.writer(stream)
-    writer.writerow(
-        [
-            "分组",
-            "实验",
-            "数据集",
-            "运行序号",
-            "随机种子",
-            "运行方案",
-            "指标",
-            "实测值",
-            "单位",
-            "论文值",
-            "备注",
-        ]
-    )
-    labels = {
-        "done": "已完成",
-        "paused": "已暂停",
-        "pending": "排队中",
-        "running": "运行中",
-        "failed": "未完成",
-        "new": "未运行",
-        "saved": "已保留进度",
-    }
-    entries = []
-    files = []
-    for number, row in enumerate(queue["rows"] + queue["history"], 1):
-        item = candidates.get(row["id"], {})
-        name = plain(item.get("experiment_name") or row["id"], 180)
-        group = "历史" if number > len(queue["rows"]) else "当前"
-        status = labels.get(row["status"], "已记录")
-        if (
-            status == "未完成"
-            and not row["runs"]
-            and "可复用配置" in row.get("reason", "")
-        ):
-            status = "待运行"
-        rule = row["policy"]
-        times = len(row["runs"])
-        measures = row.get("measurements", findings.legacy_measurements(row, item))
-        note = (
-            findings.comparisons({**row, "measurements": measures}, item)
-            if times
-            else ""
-        )
-        if group == "历史" and number == len(queue["rows"]) + 1:
-            doc.add_heading("历史运行", 1)
-        doc.add_heading(str(number) + "  " + name, 1)
-        dataset = plain(item.get("dataset") or "未指定")
-        doc.add_paragraph(f"{status}    数据集  {dataset}    已记录 {times} 次运行")
-        desc = state.get("experiment_notes", {}).get(row["id"], {})
-        for text in (
-            desc.get("task"),
-            item.get("configuration"),
-            desc.get("location"),
-            *(item.get("expected_outputs") or []),
-        ):
-            if text and plain(text, 250):
-                doc.add_paragraph(plain(text, 250))
-        if rule["known"] and rule["count"] > 1:
-            doc.add_paragraph(
-                f"参考方案为 {rule['count']} 次运行。"
-                + ("本组仅先运行一次。" if row.get("quick") else "")
-            )
-        if note:
-            doc.add_paragraph(note)
-        if row.get("reason") and status not in {"待运行", "已完成"}:
-            doc.add_paragraph(plain(row["reason"], 240))
-        for block in row.get("sections", []):
-            doc.add_heading("AI 解读 · " + _text(block["title"]), 2)
-            doc.add_paragraph(_text(block["body"]))
-        if measures:
-            name_of_stat = {
-                "mean": "均值",
-                "median": "中位数",
-                "max": "最大值",
-                "min": "最小值",
-            }.get(rule.get("aggregate"), "实测")
-            if times == 1:
-                name_of_stat = "实测"
-
-            def fmt(v):
-                return "未记录" if v is None else f"{v:.6g}"
-
-            _table(
-                doc,
-                ["测量项目", "单位", "论文值", name_of_stat, "标准差"],
-                [
-                    (
-                        m["name"],
-                        m["unit"] or "—",
-                        fmt(m.get("reference")),
-                        fmt(m.get("value")),
-                        fmt(m.get("spread")),
-                    )
-                    for m in measures
-                ],
-            )
-        targets = ([item["metric"]] if item.get("metric") else []) + item.get(
-            "metrics", []
-        )
-        for target in targets:
-            if not any(
-                m["name"] == target["name"] and m["unit"] == (target.get("unit") or "")
-                for m in measures
-            ):
-                doc.add_paragraph(
-                    f"论文参考  {_text(target['name'])}  {target['paper_value']}{_text(target.get('unit'))}，未记录对应实测值。"
-                )
-        records = []
-        for index, run in enumerate(row["runs"]):
-            seed = run.get("seed")
-            for m in measures or [None]:
-                value = m["values"][index] if m else None
-                label = m["name"] if m else "文件产出"
-                unit = m["unit"] if m else ""
-                writer.writerow(
-                    [
-                        _cell(x)
-                        for x in [
-                            group + "-" + str(number),
-                            name,
-                            dataset,
-                            index + 1,
-                            seed,
-                            run.get("method", ""),
-                            label,
-                            value,
-                            unit,
-                            m.get("reference") if m else None,
-                            "单次" if row.get("quick") else status,
-                        ]
-                    ]
-                )
-                records.append(
-                    (
-                        index + 1,
-                        seed if seed is not None else "—",
-                        run.get("method", "—"),
-                        label,
-                        _text(value) + unit if value is not None else "—",
-                    )
-                )
-            for i, f in enumerate(run.get("files", [])):
-                path = f"outputs/{number}/{index + 1}/{i + 1}-" + re.sub(
-                    r"[^\w.-]", "_", f["name"]
-                )
-                try:
-                    content, mime, _ = findings.attachment(job, row["batch"], index, i)
-                    if mode == "data":
-                        files.append((path, content))
-                    doc.add_paragraph(f"第 {index + 1} 次运行 · {_text(f['name'])}")
-                    if mime.startswith("image/") and mode == "report":
-                        try:
-                            doc.add_picture(io.BytesIO(content), width=Inches(5.4))
-                        except Exception:
-                            doc.add_paragraph("图像请在数据包中查看。")
-                except (KeyError, OSError, ValueError):
-                    doc.add_paragraph("文件缺失或内容已变化，未收录。")
-        if records:
-            doc.add_heading("逐次运行记录", 2)
-            _table(doc, ["序号", "种子", "运行方案", "测量项目", "结果"], records)
-        entries.append(
-            dict(
-                group=group,
-                experiment=name,
-                dataset=dataset,
-                status=status,
-                requested=rule["count"] if rule["known"] else None,
-                quick=row.get("quick", False),
-                runs=times,
-                methods=[r.get("method") for r in row["runs"]],
-                metrics=measures,
-                references=[
-                    {k: m.get(k) for k in ("name", "paper_value", "unit")}
-                    for m in targets
-                ],
-                notes=note,
-                interpretation=row.get("sections", []),
-            )
-        )
-    out = io.BytesIO()
+    attachments = {}
+    for key, (_, row) in zip(groups, manuscript.records(state)):
+        for i, run in enumerate(groups[key]["runs"]):
+            for j, file in enumerate(run["files"]):
+                if file.get("missing") or mode == "report" and not file.get("image"):
+                    continue
+                attachments[key, i, j] = findings.attachment(job, row["batch"], i, j)[0]
     if mode == "report":
-        doc.save(out)
-        return (
-            out.getvalue(),
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "reproduction.docx",
-        )
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("measurements.csv", stream.getvalue().encode("utf-8-sig"))
-        z.writestr(
-            "experiments.json",
-            json.dumps(
-                dict(title=title, experiments=entries), ensure_ascii=False, indent=2
-            ),
-        )
-        z.writestr(
-            "说明.txt",
-            "measurements.csv 逐次测量及随机种子，每次运行的不同指标分别占一行。\nexperiments.json 实验方案、参考值、汇总和解读。\noutputs 按实验和运行序号收录已保存的输出文件。原始训练数据不重复打包。",
-        )
-        for path, content in files:
-            z.writestr(path, content)
-    return out.getvalue(), "application/zip", "reproduction-data.zip"
+        return (_report(state, groups, draft, attachments),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "reproduction.docx")
+    return _bundle(state, groups, draft, attachments), "application/zip", "reproduction-data.zip"

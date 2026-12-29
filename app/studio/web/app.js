@@ -32,6 +32,29 @@ async function resumeEnvironment(id) {
 const modal = $("#dialog"),
   page = $("#main"),
   file = $("#file");
+let planDraft;
+function rememberPlan() {
+  if (!job || !page.querySelector("#experiment-list")) return;
+  const checked = name => Array.from(page.querySelectorAll(`[name=${name}]:checked`), el => el.value);
+  planDraft = {
+    id: job.id, revision: job.revision, prompt: job.prompt?.id,
+    candidates: checked("candidate"), compare: checked("compare"),
+    inputs: ["experiment-query","experiment-group","run-mode","experiment-minutes"]
+      .map(id => [id, document.getElementById(id)?.value]),
+  };
+}
+function restorePlan(j) {
+  if (!planDraft || planDraft.id !== j.id || planDraft.revision !== j.revision ||
+      planDraft.prompt !== j.prompt?.id || !page.querySelector("#experiment-list")) return;
+  for (const [id,value] of planDraft.inputs) {
+    const input = document.getElementById(id);
+    if (input && value != null) input.value = value;
+  }
+  for (const el of page.querySelectorAll("[name=candidate],[name=compare]"))
+    el.checked = (el.name === "compare" ? planDraft.compare : planDraft.candidates).includes(el.value);
+  for (const selector of ["#experiment-query", "[name=candidate]", "[name=compare]"])
+    page.querySelector(selector)?.dispatchEvent(new Event(selector.startsWith("#") ? "input" : "change", {bubbles:true}));
+}
 async function route(refresh = false) {
   const token = ++epoch;
   clearTimeout(timer);
@@ -53,10 +76,11 @@ async function route(refresh = false) {
     }
     if (jobRoute) {
       if (!/^[a-f0-9]{16}$/.test(id)) throw Error("无效的任务编号。");
-      const j = await api("jobs/" + id);
+      const j = await api("jobs/" + id + (batch === "environment" ? "?view=environment" : ""));
       if (token !== epoch || (refresh && job?.id === id && job.version === j.version)) return;
       if (job?.prompt?.id !== j.prompt?.id) modal.close();
       if (job?.id === id && job.version > j.version) return;
+      if (refresh) rememberPlan();
       job = j;
       {
         const needsSetup = ["analysis", "environment", "review", "build", "execution"]
@@ -68,6 +92,7 @@ async function route(refresh = false) {
         const expanded = refresh && new Map(Array.from(
           page.querySelectorAll("details[data-expand]"), el => [el.dataset.expand, el.open]
         ));
+        const reader = refresh && page.querySelector("#report-reader");
         page.innerHTML = jobPage(j, capabilities, batch);
         if (expanded?.size) {
           for (const el of page.querySelectorAll("details[data-expand]"))
@@ -75,9 +100,12 @@ async function route(refresh = false) {
         }
         bindRepos();
         bindExperiments(j);
+        restorePlan(j);
         restoreSelection(j.id);
         updateSelection();
-        void bindReport(j);
+        if (reader && reader.childElementCount && reader.querySelector("details,.report-overview"))
+          page.querySelector("#report-reader")?.replaceWith(reader);
+        else void bindReport(j);
         document.title = j.title + " · Paper2Run";
       }
     } else {
@@ -262,7 +290,7 @@ document.addEventListener("click", (e) => {
     if (["start", "restart"].includes(op) && !ids.length) return notify("请先选择未完成的实验。");
     if (job.prompt?.actions?.includes("approve")) return perform(() => decide("approve", ids[0], ids));
     return perform(async () => {
-      const service_revision = op === "remove" ? undefined : document.querySelector(".queue")?.dataset.service;
+      const service_revision = op === "remove" ? undefined : el.dataset.service || document.querySelector(".queue")?.dataset.service;
       const mode = action === "queue-complete" ? "paper" : document.querySelector("#run-mode")?.value;
       const experiment_minutes = Number(document.querySelector("#experiment-minutes")?.value) || undefined;
       await api("jobs/" + job.id + "/queue", {action:op, ids, mode, experiment_minutes, version:job.version, service_revision});
@@ -441,8 +469,10 @@ for (const ev of ["dragover", "dragleave", "drop"])
     }
   });
 window.addEventListener("hashchange", () => {
-  if (job && page.querySelector(".queue-execution") && location.hash === "#/job/" + job.id + "/results")
-    rememberSelection(job.id);
+  if (job && location.hash.startsWith("#/job/" + job.id)) {
+    if (page.querySelector(".queue-execution")) rememberSelection(job.id);
+    rememberPlan();
+  }
   $("#feedback").hidden = true;
   pendingEnvironment = "";
   modal.close();

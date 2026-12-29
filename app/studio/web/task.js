@@ -292,26 +292,72 @@ function report(j) {
  }
  `;
 }
-function pipeline(j, canView, showingResults) {
-  const queued = j.queue && j.queue.phase !== "idle";
-  const steps = ["论文分析", "复现计划", "环境准备", !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "复现结果"];
-  const i = showingResults ? 4 : queued ? (j.queue.phase === "running" && /环境/.test(j.stage) ? 2 : 3) : j.result
-    ? 4
-    : j.checkpoint==="execution" || /执行|数据准备|冒烟/.test(j.stage)
-      ? 3
-      : /环境/.test(j.stage) || j.checkpoint === "build"
-        ? 2
-        : j.plan || j.stage === "复现计划"
-          ? 1
-          : 0;
-  return `<ol class="pipeline">${steps.map((s, n) => {
-    const label = `<b>${n + 1}</b><span>${s}</span>`;
-    const link = canView && n === (showingResults ? 3 : 4);
-    const target = n === 4 ? "results" : "run";
-    return `<li class="${i === n ? "current" : ""}" ${i === n ? 'aria-current="step"' : ""}>${
-      link ? `<a href="#/job/${esc(j.id)}/${target}">${label}</a>` : label
+function stages(j, view) {
+  const q = j.queue;
+  const queued = q && !j.prompt && (j.result || q.phase !== "idle");
+  const canView = queued && hasResults(q);
+  const finished = canView && q.phase === "finished" && !j.error && !q.issue &&
+    q.order.length > 0 && q.order.every(id => q.rows.some(r => r.id === id && r.status === "done"));
+  const preparing = /环境/.test(j.stage) || j.checkpoint === "build";
+  const live = j.stage === "复现报告" ? 4 : queued ? (preparing && q.phase === "running" ? 2 : 3)
+    : j.result ? 4 : j.checkpoint === "execution" || /执行|数据准备|冒烟/.test(j.stage) ? 3
+    : preparing ? 2 : j.plan || j.stage === "复现计划" ? 1 : 0;
+  const main = queued ? 3 : live;
+  const routes = ["analysis", "plan", "environment", "run", "results"];
+  const available = [
+    j.files.includes("markdown") || j.files.includes("paper") || j.repository,
+    j.plan,
+    j.execution || j.build_progress || preparing || q?.environment_blocked ||
+      j.events.some(e => /环境|构建/.test(e.stage)) ||
+      q && [...q.rows, ...q.history].some(r => r.image_tag || r.build),
+    queued || j.execution,
+    canView || j.result,
+  ];
+  available[main] = true;
+  const wanted = routes.indexOf(view);
+  const current = available[wanted] ? wanted : finished ? 4 : main;
+  const labels = ["论文分析", "复现计划", "环境准备",
+    !queued && j.checkpoint === "execution" && j.stage !== "实验执行" ? "数据核对" : "实验运行", "复现结果"];
+  const nav = labels.map((name, n) => {
+    const running = j.status === "running" && n === live;
+    const label = `<b>${n+1}</b><span>${name}</span>${running ? '<i aria-label="正在执行" title="正在执行"></i>' : ""}`;
+    const target = n === main && !queued ? "" : "/" + routes[n];
+    const link = n !== current && available[n];
+    return `<li ${current === n ? 'class="current" aria-current="step"' : available[n] ? "" : 'aria-disabled="true"'}>${
+      link ? `<a href="#/job/${esc(j.id)}${target}">${label}</a>` : label
     }</li>`;
-  }).join("")}</ol>`;
+  }).join("");
+  return {queued, current, review: current !== main, nav: `<ol class="pipeline" aria-label="任务阶段">${nav}</ol>`};
+}
+
+function environmentPage(j) {
+  const q = j.queue, groups = new Map();
+  const names = new Map(j.plan?.experiment_candidates?.map(c => [c.candidate_id, c.experiment_name]));
+  const rows = q ? [...q.rows, ...q.history] : [];
+  for (const row of rows) {
+    for (const tag of new Set([row.image_tag, row.build?.tag].filter(Boolean))) {
+      if (!groups.has(tag)) groups.set(tag, {experiments: new Set()});
+      const group = groups.get(tag);
+      group.experiments.add(names.get(row.id) || row.id);
+      if (row.build?.tag === tag) group.build = row.build;
+    }
+  }
+  const events = j.events.filter(e => /环境|构建/.test(e.stage)).slice(-8).reverse();
+  const progress = j.build_progress && progressText(j.build_progress);
+  return `<section class="environment-page">
+    <div class="spread"><h2>环境准备</h2>${groups.size ? `<span>${groups.size} 个镜像记录</span>` : ""}</div>
+    ${q?.environment_blocked && q.issue ? `<p class="queue-warning">${esc(q.issue)}</p>` : ""}
+    ${progress ? `<p>${esc(progress)}</p>` : ""}
+    ${j.execution ? facts([["运行方式",j.execution.runner],["计算设备",j.execution.device]]) : ""}
+    ${[...groups].map(([tag, {experiments,build}]) => `<section class="environment-record">
+      <div class="spread"><h3>${esc(build?.base || "Docker 镜像")}</h3><span>${build ? (build.success ? "构建成功" : "构建未完成") : "已记录镜像"}${build?.seconds != null ? " · "+esc(build.seconds)+" 秒" : ""}</span></div>
+      <small>${esc(tag)}</small>
+      <ul>${[...experiments].map(name=>`<li>${esc(name)}</li>`).join("")}</ul>
+      ${build?.pins?.length ? `<details data-expand="deps-${esc(tag)}"><summary>构建中指定的依赖版本 ${icon("chevron-down")}</summary><p>${esc(build.pins.join(" · "))}</p></details>` : ""}
+    </section>`).join("")}
+    ${events.length ? `<h3>最近的环境记录</h3>${events.map(e=>`<p><small>${when(e.at,true)} · ${esc(e.stage)}</small>　${esc(e.text)}</p>`).join("")}` : ""}
+    ${!groups.size && !events.length && !progress && !j.execution ? "<p>暂无环境构建记录。</p>" : ""}
+  </section>`;
 }
 function nextStep(j, setup) {
   if (j.queue && j.queue.phase !== "idle") return "";
@@ -351,16 +397,15 @@ function nextStep(j, setup) {
 </div></section>`;
 }
 export function jobPage(j, setup, view) {
-  const q = j.queue;
-  const showQueue = q && !j.prompt && (j.result || q.phase !== "idle");
-  const canView = showQueue && hasResults(q);
-  const finished = canView && q.phase === "finished" && !j.error && !q.issue &&
-    q.order.length > 0 && q.order.every(id => q.rows.some(r => r.id === id && r.status === "done"));
-  const showingResults = canView && (view === "results" || (!view && finished));
+  const stage = stages(j, view);
   let body;
-  if (showQueue) {
+  if (stage.review && stage.current === 0) body = localReport(j, true);
+  else if (stage.review && stage.current === 1) body = experimentChoices(j, null, true);
+  else if (stage.review && stage.current === 2) body = environmentPage(j);
+  else if (stage.review && stage.current === 3) body = facts([["运行方式",j.execution.runner],["计算设备",j.execution.device],["数据",j.execution.data_check?.label]]);
+  else if (stage.queued) {
     const old = j.result ? detail("此前单次实验结果", results(j), false) : "";
-    body = (showingResults ? experimentResults(j) : experimentQueue(j, setup?.model?.connection)) + old;
+    body = (stage.current === 4 ? experimentResults(j, setup?.model?.connection) : experimentQueue(j, setup?.model?.connection)) + old;
   }
   else if (j.paused_reason && !active(j)) body = `<h2>${j.paused_reason.includes("用完") ? "调查次数已用完" : "复现已暂停"}</h2><p role="status">${esc(j.paused_reason)}</p><a class="link" href="#/">返回工作台</a>`;
   else if (j.recovery) body = recoveryPage(j, setup);
@@ -375,7 +420,7 @@ export function jobPage(j, setup, view) {
  ${["waiting", "running"].includes(j.status) ? `<button data-click="stop" class="danger">${icon("circle-stop")}停止任务</button>` : ""}</div>
  <h1 class="job-title">${esc(j.title)}</h1>
  ${j.service_label && active(j) ? note("使用 "+j.service_label+"，服务商可能收费。已发出的请求在停止后仍可能计费。") : ""}
- ${pipeline(j, canView, showingResults)}<div class="job"><section class="work">${j.status === "finished" ? nextStep(j, setup) : ""}${body}${j.status !== "finished" ? nextStep(j, setup) : ""}
- ${!j.queue && !active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
+ ${stage.nav}<div class="job"><section class="work" data-stage="${stage.current}">${!stage.review && j.status === "finished" ? nextStep(j, setup) : ""}${body}${!stage.review && j.status !== "finished" ? nextStep(j, setup) : ""}
+ ${!stage.review && !j.queue && !active(j) && !j.result && !j.checkpoint && (j.files.includes("paper") || j.files.includes("original")) ? `<div class="actions"><button class="secondary" data-click="restart">${icon("rotate-ccw")}重新开始</button></div>` : ""}
  </section>${sidebar(j)}</div>`;
 }

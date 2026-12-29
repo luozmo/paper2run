@@ -272,6 +272,10 @@
   font-weight: 400;
   margin-left: 5px;
 }
+.experiment-group .plan-record { padding: 0; }
+.plan-record summary { padding: 14px 16px; gap: 10px; color: var(--ink); }
+.plan-record .experiment-pick { min-width: 0; overflow-wrap: anywhere; }
+.plan-record .experiment-info { margin: 0 16px 16px; }
 .experiment-row {
   padding: 14px 16px;
   border: 1px solid var(--line);
