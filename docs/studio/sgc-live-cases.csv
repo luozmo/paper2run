@@ -1,0 +1,9 @@
+case_id,dataset,model,task,outcome,seed,test_accuracy_percent,elapsed_seconds,timing_scope,attachments
+E1,Cora,SGC,public_split,measured_once,42,81.0,0.1053,propagation_and_fit,3
+E3,Pubmed,SGC,public_split,measured_once,42,78.9,0.1421475989999976,propagation_and_fit,4
+E4,Cora,GCN,public_split,measured_once,42,80.3,2.783958429999984,training,5
+E5,Citeseer,GCN,public_split,measured_once,42,70.3,2.7340534779999643,training,7
+E20,R52,SGC,document_classification,measured_once,42,93.88629283489097,38.129530086999694,run,6
+E21,MR,SGC,document_classification,measured_once,42,76.05514912774338,9.511874047999996,run,5
+E62,Reddit,FastGCN,training_time,baseline_only,,,,,1
+E71,TWITTER-US,SGC,geolocation,timed_out,,,,,
