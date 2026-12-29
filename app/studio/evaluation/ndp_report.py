@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from app.studio import ndp
+from app.studio.evaluation import ndp
 from app.studio.evaluation.ndp_series import (
     EPOCHS,
     MEASURE,

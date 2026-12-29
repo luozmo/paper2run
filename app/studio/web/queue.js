@@ -1,19 +1,26 @@
 import {esc, icon} from "./ui.js";
 
 const labels = {new:"未运行",saved:"已保留进度",pending:"排队中",running:"运行中",paused:"已暂停",failed:"未完成",done:"已完成"};
-const missingLaunch = row => row.status === "failed" && row.reason === "没有找到对应的实验命令。";
-const needsModel = row => missingLaunch(row) || (row.status === "failed" &&
-  row.reason === "本机没有这项实验的可复用配置。连接模型服务后可自动准备。");
+const needsModel = row => row.status === "failed" && row.reason === "请先在设置中连接模型服务，再继续实验。";
 
 let returningSelection;
 
-export function runMode(rows) {
-  if (!rows.some(r=>r.policy.known && !r.policy.internal && r.policy.count>1)) return "";
-  return `<label class="run-mode">新实验的运行方式
+const duration = minutes => minutes < 60 ? minutes + " 分钟" : minutes / 60 + " 小时";
+
+export function runMode(rows, minutes = 60) {
+  const repeated = rows.some(r=>r.policy.known && !r.policy.internal && r.policy.count>1);
+  return `<div class="run-options">
+    ${repeated ? `<label class="run-mode">新实验的运行方式
     <select id="run-mode">
       <option value="once">先运行一次</option>
       <option value="paper">按论文次数运行</option>
-    </select></label>`;
+    </select></label>` : ""}
+    <label class="run-mode">每项实验时限
+      <select id="experiment-minutes">
+        ${[10,30,60,120,180].map(n => `<option value="${n}" ${n===minutes?"selected":""}>${duration(n)}</option>`).join("")}
+      </select>
+    </label>
+  </div>`;
 }
 
 export function updateSelection() {
@@ -39,9 +46,8 @@ export function experimentQueue(j, connection) {
   const running = q.phase === "running";
   const candidate = id => list.find(c => c.candidate_id === id) || j.plan;
   const left = rows.filter(r => r.status !== "done");
-  const blocked = left.filter(needsModel);
-  const needSetup = !running && !connection && blocked.length > 0;
-  const allBlocked = needSetup && blocked.length === left.length;
+  const needSetup = !running && !connection && rows.some(r => r.status !== "done" || r.quick);
+  const allBlocked = needSetup;
   const settings = `href="#/settings/${esc(j.id)}/experiments" data-model-link`;
   const selection = returningSelection?.id === j.id ? returningSelection.ids : null;
   returningSelection = null;
@@ -93,7 +99,7 @@ export function experimentQueue(j, connection) {
         ${r.verdict ? `<p>${esc(r.verdict)}</p>` : ""}
         <details class="queue-records" data-expand="runs-${esc(r.batch || r.id)}">
           <summary>每次运行记录 ${icon("chevron-down")}</summary>
-          ${r.runs.map((run,i)=>`<p>第 ${i+1} 次${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
+          ${r.runs.map((run,i)=>`<p>第 ${i+1} 次${r.mixed && run.method?" · 方案 "+esc(run.method):""}${run.seed!=null?" · 种子 "+esc(run.seed):""}</p>
             ${(run.measurements || measures.map(m=>({...m,value:m.values[i]}))).map(m=>`<div class="spread"><span>${esc(m.name)}</span><span>${score(m.value,m.unit)}</span></div>`).join("")}`).join("")}
         </details>
         ${!history && !running ? `<button class="link" data-click="queue-restart" data-id="${esc(r.id)}">${icon("rotate-ccw")}重新运行并保留本组记录</button>` : ""}
@@ -128,7 +134,7 @@ export function experimentQueue(j, connection) {
       inactive ? (!history && running && q.order.includes(r.id) ? "排队中" : "已暂停") : labels[r.status];
     const chosen = !history && !running && r.status !== "done";
     const checked = selection?.has(r.id);
-    const waiting = previousSetup && !running && !connection;
+    const waiting = needSetup && !history;
     const progress = !p.internal && p.known && p.count > 1 && (r.runs.length || active)
       ? `<small>${r.runs.length} / ${p.count} 次</small>` : "";
     const status = `<span class="queue-status">${r.quick && r.status==="done" ? "已运行一次" : state}${r.quick?"":progress}</span>`;
@@ -137,7 +143,7 @@ export function experimentQueue(j, connection) {
       return `<details class="queue-item queue-complete" data-expand="result-${esc(r.batch || r.id)}">
         <summary class="queue-line"><strong>${name}</strong>${status}
           <span class="queue-view">查看结果 ${icon("chevron-down")}</span></summary>
-        ${r.quick && !running && !history ? `<button class="secondary" data-click="queue-complete" data-id="${esc(r.id)}">${icon("play")}补齐剩余 ${p.count-1} 次</button>`:""}
+        ${r.quick && !running && !history && connection ? `<button class="secondary" data-click="queue-complete" data-id="${esc(r.id)}">${icon("play")}补齐剩余 ${p.count-1} 次</button>`:""}
         ${results(r,c,history)}</details>`;
     }
     const action = r.status === "paused" || r.status === "saved" || inactive ? "继续运行" : r.status === "failed" && !previousSetup ? "重试" : "开始运行";
@@ -148,9 +154,9 @@ export function experimentQueue(j, connection) {
       ${status}
       ${chosen && !waiting ? `<button class="link queue-one" data-click="queue-one" data-id="${esc(r.id)}" aria-label="${action} · ${name}">${icon("play")}${action}</button>` : ""}
       </div>
-      ${missingLaunch(r) && !running && !history ? `<p class="queue-warning">上次未能确定实验的启动方式，尚未开始训练。${connection ? "再次运行时，AI 会查阅作者的说明和代码。" : `<a class="link" ${settings}>去配置 AI 模型 ${icon("arrow-right")}</a>`}</p>`
-        : waiting ? `<p class="queue-warning">需要 AI 模型准备实验环境和数据。<a class="link" ${settings}>去配置 AI 模型 ${icon("arrow-right")}</a></p>`
-        : !previousSetup && r.reason ? `<p class="queue-warning">${esc(r.reason)}</p>` : ""}
+      ${r.agent_progress ? `<p class="agent-progress"><strong>AI 进展</strong> ${esc(r.agent_progress)}</p>` : ""}
+      ${!previousSetup && r.reason ? `<p class="queue-warning">${esc(r.reason)}</p>` : ""}
+      ${r.timeout_report ? `<p class="agent-progress"><strong>AI 分析</strong> ${esc(r.timeout_report)}</p>` : ""}
       ${r.runs.length ? `<details data-expand="result-${esc(r.batch || r.id)}"><summary>查看已有结果 ${icon("chevron-down")}</summary>${results(r,c,history)}</details>` : ""}
     </div>`;
   }
@@ -177,11 +183,12 @@ export function experimentQueue(j, connection) {
   return `<section class="queue" data-service="${esc(connection?.revision || "")}">
     <div class="spread"><h2>${title}</h2><span>已完成 ${count} / ${rows.length} 项</span></div>
     ${exports}${queueList}
-    ${!running && left.length ? runMode(rows) : ""}
+    ${running ? `<p class="muted">每项实验时限 · ${duration(q.experiment_minutes ?? 60)}</p>`
+      : left.length || rows.some(r => r.quick) ? runMode(rows, q.experiment_minutes) : ""}
     ${j.error || q.issue ? `<p class="queue-warning" role="alert">${esc(q.storage_blocked ? q.issue : j.error || q.issue)}</p>`:""}
     ${needSetup ? `<div class="queue-setup">
-      <div><b>有 ${blocked.length} 项实验需要先配置 AI 模型</b>
-      <p>这些实验需要另外准备环境或数据。本工作台尚未配置 AI 模型，配置后可返回这里继续。调用模型可能收费。</p></div>
+      <div><b>继续实验前请配置 AI 模型</b>
+      <p>模型将用于准备实验、处理运行错误和解读结果。配置后可返回这里继续，调用模型可能收费。</p></div>
       <a class="primary" ${settings}>${icon("sliders-horizontal")}去配置 AI 模型</a>
     </div>` : ""}
     ${allBlocked ? "" : `<div class="actions">${running ? `<button class="secondary" data-click="queue-pause" ${q.pause?"disabled":""}>${icon("pause")}暂停队列</button>` :
@@ -189,7 +196,7 @@ export function experimentQueue(j, connection) {
        ${left.length?`<button class="secondary" data-click="queue-start" disabled>${icon("play")}运行选中实验</button>
        <button class="secondary" data-click="queue-all">依次运行全部实验（${left.length}）</button>`:""}`}
     </div>`}
-    ${!running && !needSetup ? `<p class="muted">依次使用本机资源，跳过已完成项。${connection ? "准备和修复实验时可能向 "+esc(connection.label)+" 发送论文、代码和运行摘要，服务商可能收费。" : `本机已有配置的实验可以直接运行。其他实验可能需要 AI 协助。<a class="link" ${settings}>配置 AI 模型 ${icon("arrow-right")}</a>`}</p>`:""}
+    ${!running && connection ? `<p class="muted">依次使用本机资源，跳过已完成项。准备、修复和解读实验时可能向 ${esc(connection.label)} 发送论文、代码和运行摘要，服务商可能收费。</p>`:""}
     ${rows.map(r=>render(r)).join("")}
     ${q.history.length?`<details data-expand="history"><summary>历史运行记录</summary>${q.history.map(r=>render(r,true)).join("")}</details>`:""}
   </section>`;

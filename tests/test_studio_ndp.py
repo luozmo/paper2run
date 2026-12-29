@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.studio import ndp
+from app.studio.evaluation import ndp
 
 ARGS = [
     "python",

@@ -1,6 +1,16 @@
 .queue { padding: 20px 0; margin-bottom: 24px; border-bottom: 1px solid #cfded8; }
 .result-downloads,.run-mode { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; margin:14px 0; font-size:14px; }
 .run-mode select { width:auto; max-width:100%; min-height:36px; padding:5px 12px; }
+.queue .agent-progress { margin:8px 0; color:var(--muted); overflow-wrap:anywhere; line-height:1.65; }
+.queue .agent-progress strong { margin-right:6px; color:var(--ink); }
+.run-options { display:flex; flex-wrap:wrap; gap:12px 28px; margin:14px 0; }
+.run-options .run-mode { margin:0; gap:6px 12px; }
+.experiment-decision .run-options, .experiment-decision .run-mode { display:grid; grid-template-columns:minmax(0,1fr); }
+.experiment-decision .run-mode select { width:100%; }
+@media(max-width:600px) {
+  .run-options .run-mode { flex:1 1 100%; justify-content:space-between; }
+  .run-mode select { min-width:144px; }
+}
 .queue-order { padding:12px 0; border-block:1px solid #dce5e2; font-size:14px; }
 .queue-order ol { margin:6px 0 0; padding-left:24px; }
 .queue-order li { padding:4px 0; overflow-wrap:anywhere; }

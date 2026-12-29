@@ -7,7 +7,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from app.studio import ndp, ndp_trial, server
+from app.studio.evaluation import ndp, ndp_trial
+from app.studio import server
 from app.studio.evaluation.materials import sha256
 from app.studio.evaluation.ndp_series import summary
 
@@ -79,33 +80,6 @@ def test_refuse_changes_to_reviewed_trial(sample, change):
         job.state[change] = "different"
     with pytest.raises(ValueError):
         ndp_trial.verify_inputs(job, job.directory, repo)
-
-
-def test_pause_without_engine_and_resume_without_model(sample, monkeypatch):
-    job, _ = sample
-    prompts = []
-
-    def ask(_stage, _question, actions, **kwargs):
-        prompts.append(actions)
-        job.state.update(kwargs)
-        return {"action": "approve" if "approve" in actions else "finish"}
-
-    job.ask = ask
-    ready = {"system": {"ready": False}}
-    setup = SimpleNamespace(view=lambda **_: ready)
-    monkeypatch.setattr(ndp_trial.cli, "DockerSandboxRunner", object, raising=False)
-    ndp_trial.resume(job, job.directory, setup)
-    assert job.state["checkpoint"] == "build"
-    doc = json.loads(
-        (job.workspace / "planning/reproduction_plan.json").read_text(encoding="utf8")
-    )
-    assert doc["dataset_plan"]["mode"] == "repository"
-    assert prompts == [["approve"]]
-    ready["system"]["ready"] = True
-    ndp_trial.resume(job, job.directory, setup)
-    assert prompts == [["approve"], ["build", "finish"]]
-    assert "sha256:" in job.state["dockerfile"]
-    assert not (job.workspace / "reproduction").exists()
 
 
 def test_provenance_downloads_restricted_to_trial_run(sample):

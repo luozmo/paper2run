@@ -362,6 +362,23 @@
   padding: 15px 0;
   margin-block: 8px 16px;
 }
+.experiment-run {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.experiment-run > button {
+  width: 100%;
+  min-width: 0;
+  padding-inline: 10px;
+  white-space: normal;
+}
+.experiment-run > button svg {
+  flex-shrink: 0;
+}
+.experiment-run > small {
+  text-wrap: balance;
+}
 .job aside:has(.experiment-decision) {
   align-self: start;
   position: sticky;

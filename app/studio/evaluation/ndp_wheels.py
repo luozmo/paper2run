@@ -10,8 +10,8 @@ from urllib.parse import unquote
 
 import httpx
 
-from .evaluation.materials import sha256
-from .sources import BadDownload, download_checked
+from .materials import sha256
+from ..sources import BadDownload, download_checked
 
 
 @dataclass(frozen=True)

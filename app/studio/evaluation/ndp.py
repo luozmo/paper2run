@@ -8,7 +8,7 @@ import re
 import struct
 from pathlib import Path
 
-from .evaluation.cases import CASES
+from .cases import CASES
 
 CASE = next(item for item in CASES if item.id == "ndp")
 

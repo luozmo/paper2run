@@ -136,14 +136,13 @@ def _choices(request: RunRequest, result: RunResult) -> tuple[str, dict[str, lis
 
 
 class RuntimeRepairAgent:
-    """Decorate a runner with a job-wide repair budget and separate run logs."""
+    """Repair a failed run and preserve separate run logs."""
 
     def __init__(
         self, runner: SandboxRunner, *, workspace: Path,
         reasoner: Callable[[str, Path, str], str],
         confirm: Callable[[str], str | None] | None = None,
         rebuild: Callable[[str], bool] | None = None,
-        max_repairs: int = 3,
         auto_repair: bool = False, auto_rebuild: bool = False,
     ) -> None:
         self.runner = runner
@@ -152,7 +151,6 @@ class RuntimeRepairAgent:
         self.reasoner = reasoner
         self.confirm = confirm
         self.rebuild = rebuild
-        self.remaining = max_repairs
         self.auto_repair = auto_repair
         self.auto_rebuild = auto_rebuild
         self.patches: list[SourceEdit] = []
@@ -203,9 +201,6 @@ class RuntimeRepairAgent:
             result.subdir = request.subdir
             if result.status != "failed" or result.exit_code in {None, 125, 126, 127}:
                 break
-            if self.remaining <= 0:
-                history.append("已达到任务修复次数上限")
-                break
             if self.on_failure is not None:
                 # The caller owns the decision, even when no built-in suggestion matches.
                 revised = self.on_failure(request, result)
@@ -214,7 +209,6 @@ class RuntimeRepairAgent:
                 if revised == request:
                     history.append("未发现有效变化，停止重复运行")
                     break
-                self.remaining -= 1
                 history.append("在隔离副本内应用修正并重新检查")
                 request = revised
                 continue
@@ -243,7 +237,6 @@ class RuntimeRepairAgent:
                     path.write_text(diff, encoding="utf-8")
                     self.patches.append(edit)
                     self.patch_paths.append(str(path))
-                    self.remaining -= 1
                     history.append(f"{category} 临时补丁 {path}，原始日志 {result.log_path}")
                     request = request.model_copy(update={"writable_copy": True, "patches": list(self.patches)})
                     continue
@@ -258,7 +251,7 @@ class RuntimeRepairAgent:
                 history.append(f"故障类别 {category}，{hint}")
                 break
             state = dict(category=category, exit_code=result.exit_code,
-                         allowed=["stop", *choices], remaining=self.remaining,
+                         allowed=["stop", *choices],
                          missing_input_matches_argument="use_dataset" in choices,
                          prepared_dataset_mounted_readonly="use_dataset" in choices)
             self.workspace.mkdir(parents=True, exist_ok=True)
@@ -296,7 +289,6 @@ class RuntimeRepairAgent:
                     hint = "。可使用 --writable-copy 在临时副本执行" if action == "temporary_copy" else ""
                     history.append(f"未确认 {action}，停止修复{hint}")
                     break
-            self.remaining -= 1
             history.append(f"{action}：{decision.reason.rstrip('。')}，原始日志 {result.log_path}")
             if action == "rebuild":
                 self.rebuilt.add(hint_key)

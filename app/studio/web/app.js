@@ -6,7 +6,6 @@ import { bindReport, bindRepos } from "./reading.js";
 import { bindExperiments, chosen } from "./experiments.js";
 import { rememberSelection, updateSelection } from "./queue.js";
 import { jobPage } from "./task.js";
-import { live, seriesPage, prepareSeries, plotSeries } from "./series.js";
 
 let data,
   job,
@@ -25,7 +24,6 @@ async function resumeEnvironment(id) {
   ) {
     await api("jobs/" + id + "/resume", {
       version: saved.version,
-      trial: !!saved.trial,
     });
   }
   if (location.hash === "#/settings/" + id + "/engine")
@@ -39,7 +37,7 @@ async function route(refresh = false) {
   clearTimeout(timer);
   const [, path = "home", id, batch] = location.hash.split("/");
   const name = path || "home";
-  const jobRoute = name === "job" || name === "series";
+  const jobRoute = name === "job";
   const mainNav = jobRoute ? "history" : name;
   const settingsLink = $('a[data-route="settings"]');
   settingsLink.href = jobRoute ? "#/settings/" + id : "#/settings";
@@ -55,56 +53,12 @@ async function route(refresh = false) {
     }
     if (jobRoute) {
       if (!/^[a-f0-9]{16}$/.test(id)) throw Error("无效的任务编号。");
-      const polling =
-        refresh &&
-        name === "series" &&
-        job?.id === id &&
-        job.series?.some((r) => r.id === batch);
-      const update = polling ? await api(`jobs/${id}/series/${batch}`) : null;
-      const j = update
-        ? {
-            ...job,
-            series: job.series.map((r) => (r.id === batch ? update.batch : r)),
-          }
-        : await api("jobs/" + id);
-      if (token !== epoch) return;
-      if (
-        update &&
-        job.series.find((r) => r.id === batch).version === update.batch.version
-      )
-        return;
-      if (
-        !update &&
-        refresh &&
-        job?.id === id &&
-        job.version === j.version &&
-        job.series?.[0]?.version === j.series?.[0]?.version &&
-        job.series?.[0]?.id === j.series?.[0]?.id
-      )
-        return;
+      const j = await api("jobs/" + id);
+      if (token !== epoch || (refresh && job?.id === id && job.version === j.version)) return;
       if (job?.prompt?.id !== j.prompt?.id) modal.close();
       if (job?.id === id && job.version > j.version) return;
       job = j;
-      if (name === "series") {
-        const record = j.series?.find((r) => r.id === batch);
-        if (!record) throw Error("未找到此实验，请从任务记录重新打开。");
-        const detail =
-          record.status === "completed"
-            ? update || (await api(`jobs/${id}/series/${batch}`))
-            : null;
-        if (token !== epoch) return;
-        const focused = refresh && document.activeElement?.dataset.click;
-        const choosing =
-          refresh && document.activeElement?.id === "batch-choice";
-        page.innerHTML = seriesPage(j, record, detail?.report);
-        if (detail) plotSeries(detail.report);
-        if (focused === "series-pause")
-          page
-            .querySelector("[data-click=series-pause]")
-            ?.focus({ preventScroll: true });
-        if (choosing) $("#batch-choice")?.focus({ preventScroll: true });
-        document.title = "正式实验 · " + j.title + " · Paper2Run";
-      } else {
+      {
         const needsSetup = ["analysis", "environment", "review", "build", "execution"]
           .includes(j.checkpoint);
         const capabilities = !active(j) && (needsSetup || j.queue)
@@ -155,12 +109,11 @@ async function route(refresh = false) {
     if (
       token === epoch &&
       job &&
-      (active(job) ||
-        live(job.series?.find((r) => name !== "series" || r.id === batch)))
+      active(job)
     )
       timer = setTimeout(
         () => route(true),
-        job.series ? 1600 : job.status === "waiting" ? 2200 : 680,
+        job.status === "waiting" ? 2200 : 680,
       );
   }
 }
@@ -248,6 +201,7 @@ async function decide(action, value = "", experiments) {
     prompt: current.prompt?.id,
     experiments,
     mode: document.querySelector("#run-mode")?.value,
+    experiment_minutes: Number(document.querySelector("#experiment-minutes")?.value) || undefined,
     action,
     value,
   });
@@ -309,7 +263,8 @@ document.addEventListener("click", (e) => {
     return perform(async () => {
       const service_revision = op === "remove" ? undefined : document.querySelector(".queue")?.dataset.service;
       const mode = action === "queue-complete" ? "paper" : document.querySelector("#run-mode")?.value;
-      await api("jobs/" + job.id + "/queue", {action:op, ids, mode, version:job.version, service_revision});
+      const experiment_minutes = Number(document.querySelector("#experiment-minutes")?.value) || undefined;
+      await api("jobs/" + job.id + "/queue", {action:op, ids, mode, experiment_minutes, version:job.version, service_revision});
       await route();
       if (op === "remove") notify("已移出本轮，已有实验进度保留。");
     });
@@ -366,27 +321,6 @@ document.addEventListener("click", (e) => {
         throw e;
       }
     });
-  if (action === "series-prepare")
-    return perform(() => prepareSeries(job, el.dataset.id));
-  if (action === "series-start")
-    return perform(async () => {
-      const id = el.dataset.job;
-      if (job?.id !== id) throw Error("任务已更换，请重新确认。");
-      const r = await api(`jobs/${id}/series/start`, {
-        batch: el.dataset.id,
-        ticket: el.dataset.ticket,
-      });
-      modal.close();
-      const hash = `#/series/${id}/${r.id}`;
-      if (location.hash === hash) await route();
-      else location.hash = hash;
-    });
-  if (action === "series-pause")
-    return perform(async () => {
-      const id = job.id;
-      await api(`jobs/${id}/series/pause`, { batch: el.dataset.id });
-      if (job?.id === id) await route(true);
-    });
   if (action === "restart") return perform(() => create(job.id + "/restart"));
   if (action === "default-storage") return saveDrives(null);
   if (action === "check-setup") return perform(() => route());
@@ -403,11 +337,10 @@ document.addEventListener("click", (e) => {
       modal.close();
       await route(true);
     });
-  if (action === "resume" || action === "trial" || action === "continue-experiment")
+  if (action === "resume" || action === "continue-experiment")
     return perform(async () => {
       await api("jobs/" + job.id + "/resume", {
         version: job.version,
-        trial: action === "trial",
         start_experiment: action === "continue-experiment",
       });
       await route();

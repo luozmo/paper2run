@@ -1,6 +1,5 @@
 import { experimentChoices } from "./experiments.js";
 import { repositories, localReport } from "./reading.js";
-import { seriesEntry } from "./series.js";
 import { experimentQueue } from "./queue.js";
 import { recoveryPage, progressText } from "./recovery.js";
 import {
@@ -70,10 +69,6 @@ const fileLabel = {
   build: "构建日志",
   dockerfile: "Dockerfile",
   result: "工作流结果",
-  ndp: "NDP 单次运行核对",
-  ndp_mse: "测试误差 · NumPy",
-  ndp_stdout: "训练输出",
-  ndp_stderr: "批次与诊断日志",
   measurements: "计算明细",
   data: "原始观测值",
   markdown: "分析报告 · Markdown",
@@ -223,74 +218,7 @@ function metrics(r, imported, reference) {
     })
     .join("");
 }
-function trialResults(j) {
-  const r = j.result;
-  const run = r.experiment_run;
-  const check = j.ndp_check;
-  const success = run?.status === "success" && run.exit_code === 0;
-  const measured =
-    success &&
-    check?.epochs === 1 &&
-    Number.isFinite(check.mse) &&
-    check.mse >= 0;
-  const failure = r.stages.find((s) => s.status === "failed");
-  const title = measured
-    ? "单轮试跑完成"
-    : success
-      ? "训练已结束，未取得有效测试值"
-      : "单轮试跑未完成";
-  const links = []
-    .filter((key) => j.files.includes(key))
-    .map(
-      (key) =>
-        `<a class="secondary" download href="/api/jobs/${j.id}/files/${key}">${icon("download")}${fileLabel[key]}</a>`,
-    )
-    .join("");
-  return `<div class="outcome"><h2>${title}</h2>
-    <p>一维正弦回归 · CPU · ${run ? stageStatus[run.status] : "实验未启动"}${run?.exit_code != null ? " · 退出码 " + run.exit_code : ""}</p></div>
-    ${
-      measured
-        ? `<div class="numbers trial-values"><div><small>测试集 MSE</small><strong>${num(check.mse)}</strong></div>
-    <div><small>训练轮数</small><strong>1</strong></div>
-    <div><small>容器用时</small><strong>${num(run.duration_seconds)} 秒</strong></div></div>`
-        : note(
-            failure?.message ||
-              run?.error_summary ||
-              check?.issue ||
-              "没有有效的本次运行记录。",
-            "warn",
-          )
-    }
-    ${measured ? seriesEntry(j) : ""}
-    ${note("单轮试跑只验证训练和测试流程，不判定是否达标。")}
-    ${facts([
-      ["数据集", "490 条训练曲线，10 条测试曲线"],
-
-      ["论文参考", "MSE 0.0209 ± 0.0012（均值 ± 标准误）"],
-      [
-        "测试取点",
-        "仓库默认取 1 至 10 个点并包含首点，论文附录 G.1 规定随机取 10 个点。",
-      ],
-    ])}
-    ${detail(
-      "运行详情",
-      facts([
-
-        ["仓库版本", j.commit?.slice(0,12)],
-        ["指标原值", measured ? String(check.mse) : null],
-      ]) +
-        r.stages
-          .filter((s) => ["smoke_test", "experiment"].includes(s.stage))
-          .map(
-            (s) =>
-              `<div class="stage"><strong>${s.stage === "smoke_test" ? "启动检查" : "实验执行"}</strong><span>${stageStatus[s.status]}</span></div>`,
-          )
-          .join(""),
-    )}
-    ${links ? `<div class="actions">${links}</div>` : ""}`;
-}
 function results(j) {
-  if (j.trial) return trialResults(j);
   const r = j.result,
     run = r.experiment_run,
     v = r.verdict;
@@ -308,11 +236,7 @@ function results(j) {
           (c.target?.unit || "") !== (c.observation.unit || ""),
       ));
   const heading =
-    j.ndp_check?.mse != null &&
-    run?.status === "success" &&
-    run?.exit_code === 0
-      ? "已取得单次测试结果，论文结论待核对"
-      : uncertain
+    uncertain
         ? "暂时无法判断" +
           (failure ? "，" + stageName[failure.stage] + "失败" : "")
         : r.status === "failed" || failure
@@ -331,7 +255,6 @@ function results(j) {
  ${note(run?.error_summary, "warn")}${note(j.needs_human, "warn")}${note(missing ? "模块未接入：" + missing : "", "warn")}
 
  </div>
- ${j.ndp_check ? note(j.ndp_check.issue || "第 " + j.ndp_check.epochs + " 轮测试 MSE 为 " + num(j.ndp_check.mse) + "。" + j.ndp_check.note, "warn") : ""}
  ${j.execution?.data_check?.usage === "unproven" ? note(r.observations.length ? "以下为本次实测值。现有记录缺少实验实际读取的数据版本。" : "本次运行未记录可对比的数值。") : ""}
  ${metrics(r, j.source === "import", j.execution?.data_check?.usage === "unproven" ? j.plan?.metric : null)}
  ${j.measurements?.length ? facts(j.measurements.map(o=>["试跑 · "+o.name,num(o.value)+(o.unit === "%" ? "%" : "")])) : ""}
@@ -388,7 +311,7 @@ function nextStep(j, setup) {
   if (active(j) || !j.checkpoint || j.result || j.recovery) return "";
   const key = j.checkpoint;
   if (j.paused_reason && !j.can_continue) return "";
-  if (key === "execution" && !j.trial && j.status !== "error") {
+  if (key === "execution" && j.status !== "error") {
     const ex = j.execution;
     return `<section class="setup-inline"><p>将在隔离环境核对数据并运行所选实验。使用${ex?.device === "cpu" ? " CPU" : "本机计算资源"}${ex?.timeout_seconds ? "，单次最长 " + ex.timeout_seconds + " 秒" : ""}。</p><button class="primary" data-click="continue-experiment">继续复现</button></section>`;
   }
@@ -403,7 +326,7 @@ function nextStep(j, setup) {
   }[key];
   const required =
     setup &&
-    (!j.trial && !setup.model.ready && !["build", "execution"].includes(key)
+    (!setup.model.ready && !["build", "execution"].includes(key)
       ? "连接后可生成复现计划"
       : "");
   const ref =
@@ -416,9 +339,8 @@ function nextStep(j, setup) {
       : "";
   return `<section class="setup-inline">${ref}
  <div class="actions">
- ${j.sample === "ndp" && j.reference && key === "analysis" ? `<button class="primary" data-click="trial">${icon("play")}单轮试跑 · 无需密钥</button>` : ""}
- ${required ? `<a class="${j.sample === "ndp" && key === "analysis" ? "secondary" : "primary"}" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}连接模型服务</a><span class="muted">${key === "analysis" ? "下一步可生成复现计划" : label + "需要模型服务"}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
- ${!required && !j.trial && j.status === "error" && ["analysis", "review", "environment"].includes(key) ? `<a class="link" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}修改模型设置</a>` : ""}
+ ${required ? `<a class="primary" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}连接模型服务</a><span class="muted">${key === "analysis" ? "下一步可生成复现计划" : label + "需要模型服务"}</span>` : `<button class="primary" data-click="resume">${label} ${icon("arrow-right")}</button>`}
+ ${!required && j.status === "error" && ["analysis", "review", "environment"].includes(key) ? `<a class="link" href="#/settings/${j.id}/model">${icon("sliders-horizontal")}修改模型设置</a>` : ""}
 </div></section>`;
 }
 export function jobPage(j, setup) {

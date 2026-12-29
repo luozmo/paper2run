@@ -150,8 +150,10 @@ def new_queue(state, keys, restart=False, mode=None):
             row = queue["rows"][key] = _entry(key, rules[key])
         if not row["runs"] and mode is not None:
             rule = row["policy"]
+            row["mode"] = mode
             row["quick"] = mode == "once" and not rule["internal"] and rule["count"] > 1
-        row.update(status="pending", current=None, reason="")
+        row.update(status="pending", current=None, reason="", agent_progress="")
+        row.pop("timeout_report", None)
         order.append(key)
     if not order:
         raise ValueError("所选实验已经完成，可在详情中选择重新运行。")
@@ -180,8 +182,6 @@ def _build_issue(job, row):
 def view(state, job=None):
     if (
         state.get("source") not in {"pdf", "dsh"}
-        or state.get("sample")
-        or state.get("trial")
     ):
         return None
     plan = state.get("plan")
@@ -194,7 +194,8 @@ def view(state, job=None):
     queue = state.get("queue", {})
     result = dict(
         phase=queue.get("phase", "idle"),
-        issue=None if "请求次数" in (queue.get("issue") or "") else queue.get("issue"),
+        experiment_minutes=state.get("experiment_minutes", budget.DEFAULT_MINUTES),
+        issue=queue.get("issue"),
         storage_blocked=queue.get("storage_blocked", False),
         environment_blocked=queue.get("environment_blocked",False),
         current=queue.get("current"),
@@ -260,25 +261,20 @@ def public_row(row):
             "batch",
             "status",
             "reason",
+            "agent_progress",
+            "timeout_report",
             "runs",
             "summary",
             "verdict",
             "quick",
             "measurements",
+            "mixed",
             "sections",
             "current",
             "policy",
         )
         if k in row
     }
-    if row.get("status") == "paused" and re.search("AI 请求|剩余次数", row.get("reason") or ""):
-        visible["reason"] = "已保留进度，可以继续运行。"
-    elif row.get("managed") and row.get("status") == "failed" and row.get("reason"):
-        # Older AI replies mixed useful findings with unverified quota claims.
-        sentences = re.split(r"(?<=[。！？])", row["reason"])
-        visible["reason"] = "".join(
-            s for s in sentences if not re.search(r"工具调用|额度|调用次数|请求次数|剩余次数", s)
-        ).strip() or "上次实验未完成，已保存进度。"
     return visible
 
 
@@ -328,7 +324,8 @@ def command(jobs, job, setup, body):
                 raise Conflict("当前没有已暂停的实验。")
             keys = displayed["order"]
         queue = new_queue(state, keys, action == "restart", None if action == "resume" else body.get("mode","paper"))
-        changes = {}
+        changes = {"experiment_minutes": budget.minutes(body.get(
+            "experiment_minutes", displayed["experiment_minutes"]))}
         if body.get("service_revision"):
             connection = setup.view(refresh=True)["model"].get("connection") or {}
             if body["service_revision"] != connection.get("revision"):
@@ -461,36 +458,46 @@ def drive(job, setup, agent=None, context=None):
         if row["status"] == "done":
             continue
         queue["current"] = key
-        job.current.attempt_calls = 0
         row["status"] = "running"
         _save_queue(job, queue)
         if queue["pause"]:
             break
-        if setup is not None:
-            job.log("环境预检", "正在准备实验环境。")
-            if not recovery.local_ready(job, setup, force=True):
-                row["status"] = "paused"
-                queue.update(pause=True, issue=job.state["connection_issue"])
-                break
-            _save_queue(job, queue)
-            if queue["pause"]:
-                row["status"] = "paused"
-                break
-            job.update(stage="实验执行")
+        child = None
+        completed = len(row["runs"])
         try:
-            plan = (
-                team.cli._select_reproduction_candidate(base, key)
-                if base.experiment_candidates
-                else base
-            )
-            child = Experiment(job, row, plan, agent)
-            repo, receipt = repository.verify(
-                child, selected=plan.repository_url, expected=context.repository_path
-            )
-            if row.get("revision", receipt["revision"]) != receipt["revision"]:
-                raise ValueError("代码版本已变，请重新运行这组实验。")
-            row["revision"] = receipt["revision"]
-            _run_item(job, child, plan, context, setup, agent, queue, row)
+            with budget.experiment(job.current, job.state.get("experiment_minutes", budget.DEFAULT_MINUTES)):
+                if setup is not None:
+                    job.log("环境预检", "正在准备实验环境。")
+                    if not recovery.local_ready(job, setup, force=True):
+                        row["status"] = "paused"
+                        queue.update(pause=True, issue=job.state["connection_issue"])
+                        break
+                    _save_queue(job, queue)
+                    if queue["pause"]:
+                        row["status"] = "paused"
+                        break
+                    job.update(stage="实验执行")
+                plan = (
+                    team.cli._select_reproduction_candidate(base, key)
+                    if base.experiment_candidates
+                    else base
+                )
+                if job.state.get("experiment_notes", {}).get(key, {}).get("needs_detail"):
+                    plan = team.prepare_selected(job, agent, context, plan)
+                    base = plan
+                    rule = job.state["experiment_notes"][key]["repetitions"]
+                    row["policy"] = protocol(items(job.state["plan"])[key], rule)
+                    row["quick"] = (row.get("mode") == "once" and not rule["internal"]
+                                    and row["policy"]["count"] > 1)
+                    _save_queue(job, queue)
+                child = Experiment(job, row, plan, agent)
+                repo, receipt = repository.verify(
+                    child, selected=plan.repository_url, expected=context.repository_path
+                )
+                if row.get("revision", receipt["revision"]) != receipt["revision"]:
+                    raise ValueError("代码版本已变，请重新运行这组实验。")
+                row["revision"] = receipt["revision"]
+                _run_item(job, child, plan, context, setup, agent, queue, row)
         except HumanReviewCancelled:
             raise
         except environments.EnvironmentBlocked as exc:
@@ -501,8 +508,18 @@ def drive(job, setup, agent=None, context=None):
             row.update(status="paused", current=None, reason=str(exc))
             queue.update(pause=True, issue=str(exc), storage_blocked=True)
             break
-        except budget.Exhausted as exc:
-            row.update(status="paused", current=None, reason=str(exc))
+        except budget.ExperimentTimeout as exc:
+            from .timeout_report import evidence, explain
+            facts = evidence(getattr(child, "session", None), row, completed)
+            row.update(status="paused", current=None, reason=str(exc) + facts["stage"], agent_progress="")
+            _save_queue(job, queue)
+            if agent and job.state.get("consent"):
+                job.log("实验结果", "实验已停止，正在根据本次记录分析超时原因。")
+                report = explain(agent, child.workspace if child else job.workspace, facts)
+                if report:
+                    row["timeout_report"] = report
+            if not row.get("timeout_report") and facts["latest_error"]:
+                row["reason"] += "最近的错误：" + facts["latest_error"]
         except Exception as exc:
             row.update(
                 status="failed",
@@ -522,8 +539,7 @@ def drive(job, setup, agent=None, context=None):
     job.log("实验执行" if paused else "结果", "已保存实验进度。")
 
 
-def _seeded(spec, policy, index, repo):
-    import ast
+def _seeded(spec, policy, index):
 
     if policy["internal"] or policy["count"] == 1:
         return spec, None
@@ -531,28 +547,8 @@ def _seeded(spec, policy, index, repo):
     if not argv:
         raise ValueError("尚未定位到该实验的启动方式。")
     flag = policy.get("seed_flag")
-    if not flag:
-        for source in (repo / spec.experiment_subdir).glob("*.py"):
-            if source.is_symlink() or source.stat().st_size > 500000:
-                continue
-            try:
-                tree = ast.parse(source.read_bytes())
-            except (SyntaxError, ValueError):
-                continue
-            if any(
-                isinstance(call, ast.Call)
-                and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "add_argument"
-                and any(
-                    isinstance(a, ast.Constant) and a.value == "--seed"
-                    for a in call.args
-                )
-                for call in ast.walk(tree)
-            ):
-                flag = "--seed"
-                break
-    if not flag or not re.fullmatch(r"--[\w-]*seed[\w-]*", flag, re.I):
-        return spec, None
+    if not isinstance(flag, str) or not re.fullmatch(r"--[\w-]+", flag):
+        raise ValueError("seed_flag 需要明确的命令行参数名。")
     seeds = policy["seeds"]
     if seeds and (
         len(seeds) != policy["count"] or not all(type(s) is int for s in seeds)
@@ -566,60 +562,6 @@ def _seeded(spec, policy, index, repo):
     else:
         argv.extend([flag, str(seed)])
     return spec.model_copy(update={"experiment_command": argv}), seed
-
-
-def _reuse(parent, child, plan, repo):
-    """Only reuse an approved entry or the same method's documented command."""
-    import shlex
-    from . import team
-
-    state = parent.state
-    if not state.get("image_id") or not state.get("spec_digest"):
-        return None
-    original = team.ReproductionPlan.model_validate(state["plan"])
-    tag = team.cli._build_image_tag(parent.directory.name)
-    spec = team._load_execution(parent, original, tag)
-    team._check_mount(spec, repo)
-    key = child.index
-    if key == selected(state["plan"]):
-        return spec
-    candidates = items(state["plan"])
-    first = candidates[selected(state["plan"])]
-    if not first.get("model") or candidates[key].get("model") != first["model"]:
-        return None
-    argv = spec.experiment_command or []
-    if spec.pipeline or not plan.dataset or len(argv) < 2 or "--dataset" not in argv:
-        return None
-    readme = repo / "README.md"
-    if not readme.is_file() or readme.is_symlink() or readme.stat().st_size > 1000000:
-        return None
-    commands = []
-    for line in readme.read_text(encoding="utf8", errors="replace").splitlines():
-        try:
-            parts = shlex.split(line.strip().lstrip("$ ").strip(), comments=True)
-        except ValueError:
-            continue
-        if parts[:2] != argv[:2] or "--dataset" not in parts:
-            continue
-        i = parts.index("--dataset") + 1
-        if i >= len(parts) or parts[i].casefold() != plan.dataset.casefold():
-            continue
-        if "--model" in parts and parts[parts.index("--model") + 1 :][:1] != [
-            first["model"]
-        ]:
-            continue
-        if parts not in commands:
-            commands.append(parts)
-    if len(commands) != 1:
-        return None
-    return spec.model_copy(
-        update=dict(
-            experiment_command=commands[0],
-            experiment_name=plan.experiment_name,
-            metric_targets=plan.targets,
-            dataset_request=None,
-        )
-    )
 
 
 def _existing_image(team, setup, folder, tag):
@@ -639,10 +581,10 @@ def _new_environment(child, plan, context, setup, agent, row, reason=""):
     environments.build_guard(setup, child.workspace)
     folder = child.workspace / "environment"
     folder.mkdir(exist_ok=True)
-    tag = team.cli._build_image_tag(row["batch"][:16])
+    tag = team.cli._build_image_tag((uuid.uuid4().hex if reason else row["batch"])[:16])
     request_plan = plan
     if reason:
-        request_plan = plan.model_copy(update={"risks": [*plan.risks, reason[:500]]})
+        request_plan = plan.model_copy(update={"risks": [*plan.risks, "本次环境构建要求：" + reason[:1500]]})
     env = agent.plan_environment(
         reproduction_plan=request_plan,
         repository_path=context.repository_path,
@@ -654,79 +596,48 @@ def _new_environment(child, plan, context, setup, agent, row, reason=""):
     return tag, env
 
 
+def _environment_record(spec):
+    # A managed environment can move with the task. Host mounts belong to this launch only.
+    return spec.model_dump(mode="json", include={"experiment_name", "image_tag"})
+
+
 def _prepare(parent, child, plan, context, setup, agent, row):
-    from . import team, experiments
+    from . import team
 
     repo = context.repository_path
-    if row.get("spec"):
-        spec = team.ExperimentSpec.model_validate(row["spec"])
-        team._check_mount(spec, repo)
-        if row.get("managed") and not row.get("runs"):
-            try:
-                valid = team._require_image(team._docker_path(setup), spec.image_tag) == row.get("image")
-            except RuntimeError:
-                valid = False
-            if not valid:
-                for field in ("image","managed","spec","recipe"):
-                    row.pop(field,None)
-        if row.get("spec"):
-            child.update(image_id=row["image"])
-            return spec
-    spec = _reuse(parent, child, plan, repo)
-    if spec:
-        child.update(image_id=parent.state["image_id"])
-    else:
-        if not agent:
-            raise ValueError("本机没有这项实验的可复用配置。连接模型服务后可自动准备。")
-        folder = child.workspace / "environment"
-        folder.mkdir(exist_ok=True)
-        tag = team.cli._build_image_tag(row["batch"][:16])
-        managed = (child.current.started and child.state.get("consent") and
-                   child.state["consent"] == getattr(getattr(agent, "_runner", None), "revision", None))
-        image = _existing_image(team, setup, folder, tag) if managed else None
-        if managed and not image:
-            options = environments.candidates(parent, row, lambda name: team._require_image(team._docker_path(setup),name))
-            if options:
-                image, tag = options[0]["image"], options[0]["tag"]
-        if image:
-            child.update(image_id=image)
-            child.log("环境准备", "已找到同一版本代码可用的本机环境，将直接试用。")
-        else:
-            tag, env = _new_environment(child, plan, context, setup, agent, row)
-        if managed:
-            from app.reproduction.models import MountSpec
-            spec = team.ExperimentSpec(
-                experiment_name=plan.experiment_name, image_tag=tag,
-                mounts=[MountSpec(host_path=str(repo), container_path="/workspace", read_only=True)],
-                metric_targets=plan.targets, timeout_seconds=1800,
-            )
-            row.update(managed=True, image=child.state["image_id"], spec=spec.model_dump(mode="json"))
-            return spec
-        modules = team.cli._build_reproduction_modules(
-            workspace=child.workspace,
-            repository_path=repo,
-            reasoner=team._reasoner(child, agent),
-            confirm=team._responder(child),
-        )
+    if not (agent and child.current.started and child.state.get("consent")
+            and child.state["consent"] == getattr(getattr(agent, "_runner", None), "revision", None)):
+        raise ValueError("请先在设置中连接模型服务，再继续实验。")
+    folder = child.workspace / "environment"
+    folder.mkdir(exist_ok=True)
+    image = None
+    tag = (row.get("spec") or {}).get("image_tag")
+    if row.get("managed") and isinstance(tag, str) and re.fullmatch(r"paper2run-[a-f0-9]{16}:latest", tag):
         try:
-            spec = team.ReproductionWorkflow(modules).build_experiment_spec(
-                reproduction_plan=plan,
-                repository_inspection=context.report.repo_inspection,
-                environment_plan=env,
-                image_tag=tag,
-                repository_path=repo,
-            )
-            if not spec:
-                raise ValueError("尚未生成可用的实验配置。")
-            experiments.choose_command(child, spec, agent=agent, repo=repo,
-                                       inspection=context.report.repo_inspection)
-        finally:
-            if hasattr(modules.dataset, "close"):
-                modules.dataset.close()
-    if not spec.experiment_command:
-        raise ValueError("没有找到对应的实验命令。")
+            if team._require_image(team._docker_path(setup), tag) == row.get("image"):
+                image = row["image"]
+        except RuntimeError:
+            pass
+    if not image:
+        tag = team.cli._build_image_tag(row["batch"][:16])
+        image = _existing_image(team, setup, folder, tag)
+    if not image:
+        options = environments.candidates(parent, row, lambda name: team._require_image(team._docker_path(setup), name))
+        if options:
+            image, tag = options[0]["image"], options[0]["tag"]
+    if image:
+        child.update(image_id=image)
+        child.log("环境准备", "已找到同一版本代码可用的本机环境，将直接试用。")
+    else:
+        tag, _ = _new_environment(child, plan, context, setup, agent, row)
+    from app.reproduction.models import MountSpec
+    spec = team.ExperimentSpec(
+        experiment_name=plan.experiment_name, image_tag=tag,
+        mounts=[MountSpec(host_path=str(repo), container_path="/workspace", read_only=True)],
+        metric_targets=plan.targets, timeout_seconds=1800,
+    )
     team._check_mount(spec, repo)
-    row.update(spec=spec.model_dump(mode="json"), image=child.state.get("image_id"))
+    row.update(managed=True, image=child.state["image_id"], spec=_environment_record(spec))
     return spec
 
 
@@ -734,49 +645,52 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
     from . import team
 
     spec = _prepare(parent, child, plan, context, setup, agent, row)
-    root = child.workspace
+    from .agent_run import Session
     policy = row["policy"]
     count = 1 if policy["internal"] or row.get("quick") else policy["count"]
-    session = None
-    if row.get("managed"):
-        from .agent_run import Session
-        if not agent or not child.current.started or not child.state.get("consent") or (
-            child.state["consent"] != getattr(getattr(agent, "_runner", None), "revision", None)
-        ):
-            raise ValueError("本机没有这项实验的可复用配置。连接模型服务后可自动准备。")
-        session = Session(child, agent, context.repository_path, spec, plan,
-                          context.report.repo_inspection, team._docker_path(setup))
-        if not row["runs"]:
-            choices = environments.candidates(parent, row, lambda name: team._require_image(session.runner.docker,name))
-            session.context["local_environments"] = [
-                {"index":i, "from":v["experiment"],"folder":v["folder"],"current":v["image"]==row["image"]}
-                for i,v in enumerate(choices)
-            ]
-            def switch_environment(action):
-                option = action.get("environment")
-                if row["runs"]:
-                    return "已有测量，继续使用原环境。"
-                if type(option) is int and 0 <= option < len(choices):
-                    selected = choices[option]
-                    tag, image = selected["tag"], selected["image"]
-                    if team._require_image(session.runner.docker,tag) != image:
-                        return "环境已变化，未切换。"
-                elif option == "new" and isinstance(action.get("reason"),str) and action["reason"].strip():
-                    if not session.last or session.last.get("status") == "success":
-                        return "请先实际检查已有环境，依据失败信息说明需变更的条件。"
+    session = Session(child, agent, context.repository_path, spec, plan,
+                      context.report.repo_inspection, team._docker_path(setup))
+    session.quick = bool(row.get("quick"))
+    child.session = session
+    def publish_progress(message):
+        if row.get("agent_progress") != message:
+            row["agent_progress"] = message
+            _save_queue(parent, queue)
+    session.publish_progress = publish_progress
+    def configure_environments():
+        choices = environments.candidates(parent, row, lambda name: team._require_image(session.runner.docker,name))
+        session.context["local_environments"] = [
+            {"index":i, "from":v["experiment"],"folder":v["folder"],"current":v["image"]==row["image"]}
+            for i,v in enumerate(choices)
+        ]
+        def switch_environment(action):
+            option = action.get("environment")
+            if type(option) is int and 0 <= option < len(choices):
+                selected = choices[option]
+                tag, image = selected["tag"], selected["image"]
+                if team._require_image(session.runner.docker,tag) != image:
+                    return "环境已变化，未切换。"
+            elif option == "new" and isinstance(action.get("reason"),str) and action["reason"].strip():
+                try:
                     tag, _ = _new_environment(child,plan,context,setup,agent,row,action["reason"])
-                    image = child.state["image_id"]
-                else:
-                    return "请选用当前提供的环境编号，或说明无法使用已有环境的具体原因。"
-                child.update(image_id=image)
-                session.spec = session.spec.model_copy(update={"image_tag":tag})
-                row.update(spec=session.spec.model_dump(mode="json"),image=image)
-                for entry in session.context["local_environments"]:
-                    entry["current"] = choices[entry["index"]]["image"]==image
-                session.last = None
-                _save_queue(parent,queue)
-                return "已切换运行环境，可以继续试跑。"
-            session.switch_environment = switch_environment
+                except (StorageBlocked, budget.ExperimentTimeout, HumanReviewCancelled):
+                    raise
+                except RuntimeError as exc:
+                    from .repair import public_read
+                    return {"blocked":"environment", "reason":public_read(str(exc))[:500]}
+                image = child.state["image_id"]
+            else:
+                return "请提供环境编号，或用 reason 描述新环境的依赖需求。"
+            child.update(image_id=image)
+            session.spec = session.spec.model_copy(update={"image_tag":tag})
+            row.update(spec=_environment_record(session.spec),image=image)
+            for entry in session.context["local_environments"]:
+                entry["current"] = choices[entry["index"]]["image"]==image
+            session.last = None
+            _save_queue(parent,queue)
+            return "已切换运行环境，可以继续试跑。"
+        session.switch_environment = switch_environment
+    configure_environments()
     while len(row["runs"]) < count:
         index = len(row["runs"])
         parent.check()
@@ -784,81 +698,21 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
         if queue["pause"]:
             row["status"] = "paused"
             return
-        if session:
-            row["current"] = index + 1
-            _save_queue(parent, queue)
-            point, recipe = session.measure(policy, index, row.get("recipe"))
-            if row.get("recipe") and recipe != row["recipe"]:
-                raise ValueError("后续运行方式发生变化，已保留原成绩。请单独重新运行这一组。")
-            row.update(recipe=recipe, current=None, measurement_only=True, repaired=bool(recipe.get("prepare")))
-            row["runs"].append(point)
-            _save_queue(parent, queue)
-            continue
-        actual, seed = _seeded(spec, policy, index, context.repository_path)
-        child.repeat_measurement = index > 0 and row.get("measurement_only", False)
-        child.path = root / (str(index + 1) + "-" + uuid.uuid4().hex[:6])
-        folder = child.path / "planning"
-        folder.mkdir(parents=True)
-        save_json(folder / "reproduction_plan.json", child.state["plan"])
-        save_json(folder / "spec.json", actual.model_dump(mode="json"))
-        child.update(
-            spec_digest=hashlib.sha256((folder / "spec.json").read_bytes()).hexdigest(),
-            result=None,
-            paused_reason=None,
-            execution_failure=None,
-        )
         row["current"] = index + 1
         _save_queue(parent, queue)
-        team._execute(
-            child,
-            agent,
-            context,
-            plan,
-            actual.image_tag,
-            saved_spec=actual,
-            setup=setup,
-        )
-        result = child.state.get("result") or {}
-        if (result.get("experiment_run") or {}).get("status") != "success":
-            raise ValueError(
-                child.state.get("paused_reason") or "实验未完成，已保存进度。"
-            )
-        observations = result.get("observations", [])
-        if not observations or not all(math.isfinite(o["value"]) for o in observations):
-            raise ValueError("实验已运行，尚未取得可核对的产出。")
-        metric = observations[0]
-        usage = child.state["execution"]["data_check"].get("usage")
-        row["measurement_only"] = (
-            child.state["execution"]["data_check"]["state"] == "measurement"
-        )
-        valid = (
-            usage not in ("unproven", "mismatch")
-            and len(plan.targets) == 1 and metric.get("unit") == plan.targets[0].unit
-        )
-        if seed is not None and not policy["seeds"]:
-            valid = False
-        patched = bool(result["experiment_run"].get("patch_paths"))
-        if patched:
-            valid = False
-            row["repaired"] = True
-        row["runs"].append(
-            dict(
-                measurements=[{k: o.get(k) for k in ("name","value","unit")} for o in observations],
-                value=metric["value"],
-                unit=metric.get("unit"),
-                seed=seed,
-                verified=valid,
-                run=child.path.name,
-            )
-        )
-        row["current"] = None
+        point, recipe = session.measure(policy, index, row.get("recipe"))
+        identity = json.dumps([row.get("image"), recipe], sort_keys=True)
+        point["method"] = hashlib.sha256(identity.encode()).hexdigest()[:12]
+        row.update(recipe=recipe, current=None, measurement_only=True,
+                   repaired=bool(row.get("repaired") or recipe.get("prepare")))
+        row["runs"].append(point)
+        row["mixed"] = len({p.get("method") for p in row["runs"]}) > 1
         _save_queue(parent, queue)
     rule = dict(policy, count=1, aggregate="single") if row.get("quick") else policy
     row["measurements"] = findings.collect(dict(row, policy=rule),plan)
-    if session and session.remaining:
-        child.log("实验结果","正在整理本次实验的发现和证据。")
+    child.log("实验结果","正在整理本次实验的发现和证据。")
     row["sections"] = findings.interpret(session, row, plan)
     row["status"] = "done"
-    if len(row["measurements"]) == 1 and all("value" in point for point in row["runs"]):
+    if not row.get("mixed") and len(row["measurements"]) == 1 and all("value" in point for point in row["runs"]):
         row["summary"] = summary([point["value"] for point in row["runs"]], rule)
     row["verdict"] = findings.comparisons(row,plan)

@@ -74,6 +74,14 @@ def _github_content(url):
             f"https://cdn.jsdelivr.net/gh/{repo}@{ref}/{filename}")
 
 
+def http_reason(exc):
+    response = exc.response
+    detail = f"{exc.request.url.host} HTTP {response.status_code}"
+    if response.status_code in (403, 429) and response.headers.get("x-ratelimit-remaining") == "0":
+        detail += "（接口剩余请求为零）"
+    return detail
+
+
 def fetch(action, root, check):
     url = action.get("url")
     alternative = _github_content(url) if isinstance(url, str) and not action.get("search") else None
@@ -84,15 +92,20 @@ def fetch(action, root, check):
     if urlsplit(url).netloc == "raw.githubusercontent.com":
         urls.insert(0,(url,False))
     urls.append((mirror,False))
+    attempts = []
     for index,(source, raw_api) in enumerate(urls):
         check()
         try:
             return _download({**action,"url":source},root,check,raw_api,mirror)
-        except httpx.TransportError:
+        except httpx.TransportError as exc:
+            attempts.append(f"{urlsplit(source).hostname} {type(exc).__name__}")
             if index == len(urls)-1:
+                exc.source_attempts = attempts
                 raise
         except httpx.HTTPStatusError as exc:
+            attempts.append(http_reason(exc))
             if index == len(urls)-1 or exc.response.status_code not in (404,408,500,502,503,504):
+                exc.source_attempts = attempts
                 raise
 
 

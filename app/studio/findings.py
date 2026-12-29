@@ -157,7 +157,7 @@ def collect(row, plan):
         match = next(
             (m for m in plan.targets if m.name == name and (m.unit or "") == unit), None
         )
-        stats = summary(values, row["policy"]) if None not in values else {}
+        stats = summary(values, row["policy"]) if None not in values and not row.get("mixed") else {}
         derived = any(
             m.get("derived")
             for r in runs
@@ -179,13 +179,15 @@ def collect(row, plan):
 
 
 def interpret(session, row, plan):
-    if not session or not session.remaining:
+    if not session:
         return []
     evidence = {
         "experiment": plan.experiment_name,
         "dataset": getattr(plan, "dataset", None),
         "question": plan.success_definition,
         "actual_run_count": len(row["runs"]),
+        "methods": [p.get("method") for p in row["runs"]],
+        "aggregation": "执行步骤或环境变化，仅分开解读，禁止合并统计。" if row.get("mixed") else "参考已汇总的测量。",
         "launch": public_read(str((row.get("recipe") or {}).get("run","")))[:500],
         "expected": plan.expected_outputs,
         "paper": [
@@ -245,6 +247,8 @@ def interpret(session, row, plan):
 
 
 def comparisons(row, item):
+    if row.get("mixed"):
+        return "运行步骤或环境有变化，各次结果已分别保留，未合并统计。"
     """Summarise observed differences without claiming protocol equivalence."""
     points = row.get("measurements", [])
     runs = row.get("runs", [])

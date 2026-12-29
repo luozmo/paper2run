@@ -44,6 +44,25 @@ def test_other_experiment_reuses_verified_image_before_model(tmp_path, monkeypat
     assert spec.image_tag==earlier()["spec"]["image_tag"]
 
 
+def test_retry_rebinds_only_verified_repo_after_copy(tmp_path, monkeypatch):
+    current = tmp_path / "copied" / "repositories" / "repo"
+    current.mkdir(parents=True)
+    row = earlier(batch="a"*32)
+    row["spec"]["mounts"] = [dict(host_path=str(tmp_path/"old"), container_path="/workspace", read_only=True)]
+    child = NS(workspace=tmp_path,state={"consent":"accepted"},current=NS(started=True),log=Mock())
+    child.update = child.state.update
+    agent = NS(_runner=NS(revision="accepted"))
+    monkeypatch.setattr(team, "_docker_path", lambda setup:"docker")
+    monkeypatch.setattr(team, "_require_image", lambda binary,tag:row["image"])
+    for _ in range(2):
+        spec = queueing._prepare(NS(state={}),child,NS(experiment_name="copied", targets=[]),
+                                 NS(repository_path=current),None,agent,row)
+        assert "mounts" not in row["spec"]
+        team._check_mount(spec,current)
+        with pytest.raises(ValueError):
+            team._check_mount(spec,tmp_path/"old")
+
+
 def test_build_refused_before_model(monkeypatch):
     agent=Mock()
     monkeypatch.setattr(env,"build_guard",Mock(side_effect=env.EnvironmentBlocked("磁盘空间不足")))

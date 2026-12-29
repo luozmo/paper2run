@@ -142,6 +142,27 @@ def test_bad_environment_response_not_written(tmp_path, file):
     assert not (workspace / "Dockerfile").exists()
 
 
+def test_environment_corrects_unresolved_image_before_saving(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    workspace = tmp_path / "environment"
+    workspace.mkdir()
+    prompts = []
+    def reply(item, prompt):
+        prompts.append(prompt)
+        assert not (workspace / "Dockerfile").exists()
+        name = "${BASE}" if len(prompts) == 1 else "python:3.12"
+        return json.dumps({"environment_plan": dict(base_image=name, workdir="/workspace",
+                          build_context=".", smoke_commands=["python --version"]), "dockerfile":"FROM " + name})
+    monkeypatch.setattr(compat, "check_active", lambda: SimpleNamespace(job=SimpleNamespace(log=lambda *a: None)))
+    monkeypatch.setattr(compat.service, "checked", lambda revision: None)
+    monkeypatch.setattr(compat, "request", reply)
+    item = SimpleNamespace(revision="test", label="test")
+    result = compat.runner(item)("prepare", workspace, "env-plan-test")
+    assert "${BASE}" in prompts[1]
+    assert json.loads(result)["base_image"] == "python:3.12"
+    assert (workspace / "Dockerfile").read_text().strip() == "FROM python:3.12"
+
+
 @pytest.mark.parametrize(
     ("provider", "protocol", "url"),
     [

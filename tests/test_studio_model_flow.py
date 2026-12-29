@@ -10,6 +10,14 @@ import pytest
 from test_studio_resume import ClientJob, _serve
 from test_studio_team import REPO, _plan
 
+
+def catalogue():
+    return json.dumps({"experiments": [
+        {"experiment_name": f"{key} score", "dataset": f"dataset-{key}",
+         "task": task, "expected_outputs": ["评分"], "location": "表 2"}
+        for key, task in [("A", "根据气温和气压估计降雨量"), ("B", "根据温度和湿度预测明天是否会下雨")]
+    ]})
+
 from app.models import PaperMetadata, PaperReport
 from app.repo_discovery import GitHubRepoDiscovery
 from app.studio.provision import model, windows
@@ -68,18 +76,15 @@ def endpoint(tmp_path, monkeypatch):
                     paper=PaperMetadata(title="Simulated paper")
                 ).model_dump_json()
                 if len(captured) == 2
-                else json.dumps(
-                    {
-                        "plan": _plan(),
-                        "reader_notes": {
-                            "B": {
-                                "task": "根据温度和湿度预测明天是否会下雨",
-                                "difference": "与第一项相比增加了湿度观测，检验它对预报的帮助",
-                            }
-                        },
-                    }
-                )
+                else catalogue()
                 if len(captured) == 3
+                else json.dumps({
+                    "metrics": [_plan()["experiment_candidates"][1]["metric"]],
+                    "expected_outputs": ["评分和曲线"], "repetitions": {"count": 5},
+                    "steps": _plan()["steps"], "success_definition": "within 1%",
+                    "tolerance_relative": 0.01, "tolerance_reason": "fixture",
+                })
+                if len(captured) == 4
                 else json.dumps(
                     {
                         "environment_plan": {
@@ -187,7 +192,7 @@ def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode, monkeypatch)
         )
         assert len(calls) == 3
         assert "大学生" in json.dumps(calls[2], ensure_ascii=False)
-        assert "预测明天" in state["experiment_notes"]["B"]["task"]
+        assert "预测明天" in state["experiment_notes"]["E2"]["task"]
         assert all(packet["model"] == "example-test" for _, packet in calls)
         assert all(
             path
@@ -200,10 +205,15 @@ def test_plan_with_real_loopback_requests(tmp_path, endpoint, mode, monkeypatch)
         monkeypatch.setattr(environments, "inspect_space", lambda *args, **kwargs: None)
         readiness = iter([True, False])
         monkeypatch.setattr(recovery, "local_ready", lambda *a, **kw: next(readiness))
-        session.press("approve", "B")
+        session.press("approve", "E2")
         assert session.state("finished")["plan"]["experiment_name"] == "B score"
         assert session.state("finished")["checkpoint"] == "build"
-        assert len(calls) == 4
+        assert len(calls) == 5
+        detail = json.dumps(calls[3], ensure_ascii=False)
+        assert "B score" in detail and "A score" not in detail
+        assert "score-B" in json.dumps(calls[4], ensure_ascii=False)
+        assert session.job.state["experiment_notes"]["E2"]["repetitions"]["count"] == 5
+        assert session.job.state["experiment_notes"]["E1"]["needs_detail"]
         assert (
             (session.job.workspace / "environment" / "Dockerfile")
             .read_text(encoding="utf-8")
@@ -220,7 +230,7 @@ def test_bad_plan_retries_only_planning(tmp_path, endpoint):
         [
             PaperReport(paper=PaperMetadata(title="Synthetic test")).model_dump_json(),
             '{"unrelated":"private_response_marker"}',
-            json.dumps(_plan()),
+            catalogue(),
         ]
     )
     with pymupdf.open() as pdf:
@@ -256,7 +266,7 @@ def test_bad_plan_retries_only_planning(tmp_path, endpoint):
         assert len(calls) == 3
         assert session.state("waiting")["checkpoint"] == "review"
         assert len(calls) == 3
-        session.press("approve", "A")
+        session.press("approve", "E1")
         stopped = session.state("finished")
         assert stopped["checkpoint"] == "environment"
         assert stopped["blocker"] == "connection"

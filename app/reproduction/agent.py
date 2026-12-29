@@ -44,7 +44,7 @@ class EnvironmentRepairAgent:
         self,
         *,
         reasoner: Reasoner,
-        max_steps: int = 12,
+        max_steps: int | None = None,
         max_build_attempts: int = 3,
         max_human_questions: int = 3,
         prompt_loader: PromptLoader | None = None,
@@ -53,7 +53,7 @@ class EnvironmentRepairAgent:
         progress: ProgressCallback | None = None,
     ) -> None:
         if (
-            max_steps < 1
+            (max_steps is not None and max_steps < 1)
             or max_build_attempts < 1
             or max_human_questions < 0
         ):
@@ -113,9 +113,11 @@ class EnvironmentRepairAgent:
         human_questions = 0
         human_dialogue: list[dict[str, str]] = []
 
-        for step in range(1, self.max_steps + 1):
+        step = 0
+        while self.max_steps is None or step < self.max_steps:
+            step += 1
             self._emit(
-                f"第 {step}/{self.max_steps} 步：等待 Agent 决策..."
+                f"第 {step} 步：等待 Agent 决策..."
             )
             prompt = self.prompt_loader.render_task(
                 "reproduction_agent",
@@ -158,7 +160,7 @@ class EnvironmentRepairAgent:
                     last_observation,
                 )
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：Agent 调用失败，"
+                    f"第 {step} 步：Agent 调用失败，"
                     f"继续下一步（{_brief(exc)}）"
                 )
                 continue
@@ -170,7 +172,7 @@ class EnvironmentRepairAgent:
                 last_observation = f"Invalid action JSON: {exc}"
                 self._append_event(events_path, step, None, last_observation)
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：Agent 动作无法解析，"
+                    f"第 {step} 步：Agent 动作无法解析，"
                     "继续下一步"
                 )
                 continue
@@ -193,7 +195,7 @@ class EnvironmentRepairAgent:
                     last_build,
                 )
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：基础镜像预检未通过，"
+                    f"第 {step} 步：基础镜像预检未通过，"
                     "要求 Agent 先向用户确认"
                 )
                 continue
@@ -212,14 +214,14 @@ class EnvironmentRepairAgent:
                         last_build,
                     )
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：提问为空，继续下一步"
+                        f"第 {step} 步：提问为空，继续下一步"
                     )
                     continue
 
                 if human_questions >= self.max_human_questions:
                     summary = f"人工提问次数已达上限：{question}"
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：人工提问次数已达上限"
+                        f"第 {step} 步：人工提问次数已达上限"
                     )
                     self._append_event(
                         events_path,
@@ -239,7 +241,7 @@ class EnvironmentRepairAgent:
                 if self.human_responder is None:
                     summary = f"需要人工回答：{question}"
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：需要人工回答，"
+                        f"第 {step} 步：需要人工回答，"
                         "当前终端不可交互"
                     )
                     self._append_event(
@@ -259,7 +261,7 @@ class EnvironmentRepairAgent:
 
                 human_questions += 1
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：向人工提问："
+                    f"第 {step} 步：向人工提问："
                     f"{_brief(question)}"
                 )
                 try:
@@ -276,7 +278,7 @@ class EnvironmentRepairAgent:
                         last_build,
                     )
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：人工输入失败"
+                        f"第 {step} 步：人工输入失败"
                     )
                     return EnvironmentRepairResult(
                         status="needs_human",
@@ -320,7 +322,7 @@ class EnvironmentRepairAgent:
                     last_build,
                 )
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：已收到人工回复，继续..."
+                    f"第 {step} 步：已收到人工回复，继续..."
                 )
                 continue
 
@@ -334,7 +336,7 @@ class EnvironmentRepairAgent:
                         "Agent requested human input before a verified build"
                     )
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：Agent 请求结束"
+                    f"第 {step} 步：Agent 请求结束"
                     f"（{status}）：{_brief(summary)}"
                 )
                 self._append_event(
@@ -363,7 +365,7 @@ class EnvironmentRepairAgent:
                 if build_attempts >= self.max_build_attempts:
                     last_observation = "Build attempt limit reached"
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：已达到构建次数上限"
+                        f"第 {step} 步：已达到构建次数上限"
                     )
                     self._append_event(
                         events_path,
@@ -375,7 +377,7 @@ class EnvironmentRepairAgent:
                     continue
                 build_attempts += 1
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：执行 Docker 构建"
+                    f"第 {step} 步：执行 Docker 构建"
                     f"（第 {build_attempts}/{self.max_build_attempts} 次），"
                     "日志写入 build.log..."
                 )
@@ -399,7 +401,7 @@ class EnvironmentRepairAgent:
                 if result.status == "success":
                     summary = "Docker build succeeded and image was verified"
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：Docker 构建成功，"
+                        f"第 {step} 步：Docker 构建成功，"
                         "镜像校验通过"
                     )
                     self._append_event(
@@ -417,7 +419,7 @@ class EnvironmentRepairAgent:
                         final_build=result,
                     )
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：Docker 构建失败"
+                    f"第 {step} 步：Docker 构建失败"
                     f"（{_brief(result.error_summary or '未知错误')}），"
                     "交回 Agent 修复"
                 )
@@ -442,7 +444,7 @@ class EnvironmentRepairAgent:
                         "observation and choose a different action."
                     )
                     self._emit(
-                        f"第 {step}/{self.max_steps} 步：跳过重复读取 {read_key}"
+                        f"第 {step} 步：跳过重复读取 {read_key}"
                     )
                     self._append_event(
                         events_path,
@@ -457,7 +459,7 @@ class EnvironmentRepairAgent:
             action_path = action.path or "(未指定路径)"
             action_label = "读取" if action.action == "read_file" else "写入"
             self._emit(
-                f"第 {step}/{self.max_steps} 步：{action_label} {action_path}"
+                f"第 {step} 步：{action_label} {action_path}"
             )
             try:
                 if action.action == "read_file":
@@ -477,7 +479,7 @@ class EnvironmentRepairAgent:
             except (OSError, ValueError) as exc:
                 observation = f"Tool error: {exc}"
                 self._emit(
-                    f"第 {step}/{self.max_steps} 步：操作失败（{_brief(exc)}）"
+                    f"第 {step} 步：操作失败（{_brief(exc)}）"
                 )
             last_observation = observation
             self._append_event(

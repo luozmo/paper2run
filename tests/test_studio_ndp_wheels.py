@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.studio import ndp_wheels as wheels
+from app.studio.evaluation import ndp_wheels as wheels
 from app.studio import sources
 
 

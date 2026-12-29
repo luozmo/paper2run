@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from app.studio import ndp, ndp_trial
+from app.studio.evaluation import ndp, ndp_trial
 from app.studio.evaluation import ndp_report, ndp_series
 from app.studio.evaluation.materials import sha256
 from app.studio.evaluation.series_evidence import publish, verify_trial

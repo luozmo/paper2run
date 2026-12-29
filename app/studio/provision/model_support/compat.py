@@ -19,6 +19,7 @@ from app.reproduction import EnvironmentPlan
 from . import service
 
 _MAX_RESPONSE = 16 * 1024 * 1024
+_REQUEST_TIMEOUT_SECONDS = 600
 TEST_PROMPT = "Please reply with just OK."
 _INSTRUCTIONS = "Follow the user's instructions accurately. When a JSON schema is provided, return only a complete valid JSON object matching it."
 _INCOMPLETE = "模型输出没有完整结束。请检查网络或模型的输出长度限制，再决定是否重试。"
@@ -175,6 +176,63 @@ def _events(raw: str):
             event = ""
 
 
+class ReplyBuffer:
+    """Stop at a complete protocol event, even if HTTP stays open."""
+
+    def __init__(self, reply):
+        self.streaming = "text/event-stream" in reply.headers.get("content-type", "").lower()
+        self.body = bytearray()
+        self.pending = bytearray()
+        self.characters = 0
+        self.terminal = False
+
+    def feed(self, part):
+        if len(part) + len(self.body) > _MAX_RESPONSE:
+            raise ModelError("返回数据超过安全读取上限，请缩短输出。")
+        self.body.extend(part)
+        if not self.streaming:
+            return bool(part.strip())
+        self.pending.extend(part)
+        progress = False
+        while match := re.search(rb"\r?\n\r?\n", self.pending):
+            frame = self.pending[:match.end()].decode("utf-8-sig", errors="replace")
+            del self.pending[:match.end()]
+            for event, data in _events(frame):
+                if data.strip() == "[DONE]":
+                    self.terminal = True
+                    break
+                try:
+                    packet = json.loads(data)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(packet, dict):
+                    continue
+                kind = packet.get("type") or event
+                if kind in ("heartbeat", "ping", "keepalive"):
+                    continue
+                progress = True
+                if kind == "response.output_text.delta":
+                    self.characters += len(_text(packet.get("delta")))
+                if packet.get("error") or kind in (
+                    "response.completed", "response.incomplete", "response.cancelled",
+                    "response.failed", "error",
+                ):
+                    self.terminal = True
+                for choice in packet.get("choices") or []:
+                    if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                        continue
+                    delta = choice.get("delta")
+                    if isinstance(delta, dict):
+                        self.characters += len(_text(delta.get("content")))
+                    if choice.get("finish_reason") is not None:
+                        self.terminal = True
+            if self.terminal:
+                if self.pending:
+                    del self.body[-len(self.pending):]
+                break
+        return progress
+
+
 def read_text(raw: bytes) -> str:
     try:
         value = raw.decode("utf-8-sig").strip()
@@ -261,7 +319,7 @@ def request(
     run = check_active()
     if run and not testing and transport is None:
         return asyncio.run(_request_job(run, item, prompt))
-    deadline = 45 if testing else 360
+    deadline = 45 if testing else _REQUEST_TIMEOUT_SECONDS
     try:
         key = item.open_key()
     except (UnicodeError, OSError, ValueError):
@@ -300,14 +358,14 @@ def request(
                         reason = _status(reply.status_code)
                     raise ModelError(reason)
                 raise ModelError(_status(reply.status_code))
-            content = bytearray()
+            buffer = ReplyBuffer(reply)
             for part in reply.iter_bytes():
                 if time.monotonic() - started > deadline:
                     raise ModelError(_status(408))
-                if len(part) + len(content) > _MAX_RESPONSE:
-                    raise ModelError("返回数据超过安全读取上限，请缩短输出。")
-                content.extend(part)
-        text = read_text(bytes(content))
+                buffer.feed(part)
+                if buffer.terminal:
+                    break
+        text = read_text(bytes(buffer.body))
         if key in text:
             raise ModelError("响应含有敏感信息，已停止处理。")
         service.mark_verified(item)
@@ -322,8 +380,13 @@ _ENV_OUTPUT = """
 本次为纯文本 API，没有文件工具。必须通过以下方式交付前述任务中的两个文件。
 只返回一个 JSON 对象，包含 environment_plan（符合上述 EnvironmentPlan 的对象）
 和 dockerfile（完整 Dockerfile 字符串，按 JSON 转义换行）。不要执行命令或声称已写文件。
+工作台不传构建参数。base_image 与唯一的 FROM 必须填写同一个可直接拉取的具体镜像名及版本，不得使用变量或占位符。
 由工作台在本地核验和保存，缺少文件信息时在方案里标明风险。
 """
+
+
+class UnresolvedImage(ModelError):
+    pass
 
 
 def _environment(text: str, workspace: Path) -> str:
@@ -331,6 +394,10 @@ def _environment(text: str, workspace: Path) -> str:
         data = extract_json_object(text)
         plan = EnvironmentPlan.model_validate(data["environment_plan"])
         dockerfile = data["dockerfile"]
+        if "$" in plan.base_image or (
+            isinstance(dockerfile, str) and re.search(r"(?im)^[ \t]*FROM[ \t]+[^\n]*\$", dockerfile)
+        ):
+            raise UnresolvedImage("基础镜像含未解析的变量。工作台没有提供构建参数，请将 FROM 和 base_image 都改为具体镜像名。")
         if (
             not isinstance(dockerfile, str)
             or len(dockerfile) > 131072
@@ -361,7 +428,17 @@ def runner(item: service.Connection):
                 str(root).replace("\\", "\\\\"), "[local]"
             )
         if session_id.startswith("env-plan-") and workspace.name == "environment":
-            return _environment(request(item, text + _ENV_OUTPUT), workspace)
+            prompt = text + _ENV_OUTPUT
+            while True:
+                reply = request(item, prompt)
+                try:
+                    return _environment(reply, workspace)
+                except UnresolvedImage as exc:
+                    run = check_active()
+                    if not run:
+                        raise
+                    run.job.log("环境计划", "基础镜像使用了未赋值的变量，正在请模型修正。")
+                    prompt = text + _ENV_OUTPUT + "\n上次方案未通过预检。" + str(exc) + "\n请修正后重新提交完整方案。\n" + reply[:16000]
         return request(item, text)
 
     execute.label = item.label
@@ -383,11 +460,17 @@ async def _request_job(run, item, prompt):
                 "max_output_tokens" if item.protocol == "responses" else "max_tokens"
             ] = 1500
         started = loop.time()
-        deadline = started + 360
-        progress = started + 300
-        body = bytearray()
-        pending = b""
-        seen = set()
+        deadline = started + (30 if prompt.startswith("EXPERIMENT_TIMEOUT_REPORT\n") else _REQUEST_TIMEOUT_SECONDS)
+        progress = min(deadline, started + 300)
+        buffer = None
+        planning = run.job.state.get("stage") == "复现计划"
+        next_log = started + 30
+
+        def report(status):
+            if planning:
+                size = len(buffer.body) if buffer else 0
+                detail = f"，流式正文 {buffer.characters} 字" if buffer and buffer.streaming else ""
+                run.job.log("复现计划", f"{status}，耗时 {loop.time()-started:.0f} 秒，收到 {size} 字节{detail}。")
         async with httpx.AsyncClient(
             trust_env=False,
             follow_redirects=False,
@@ -416,31 +499,19 @@ async def _request_job(run, item, prompt):
                 ) as reply:
                     if not reply.is_success:
                         raise ModelError(_status(reply.status_code))
-                    streaming = "text/event-stream" in reply.headers.get(
-                        "content-type", ""
-                    )
+                    buffer = ReplyBuffer(reply)
                     async for part in reply.aiter_bytes():
                         run.check()
-                        body.extend(part)
-                        if len(body) > _MAX_RESPONSE:
-                            raise ModelError("模型回复过长。")
-                        if streaming:
-                            pending += part
-                            advanced = False
-                            while b"\n" in pending:
-                                line, pending = pending.split(b"\n", 1)
-                                if line.startswith(b"data:") and line not in seen:
-                                    seen.add(line)
-                                    advanced |= (
-                                        bool(line[5:].strip())
-                                        and b"heartbeat" not in line
-                                    )
-                        else:
-                            advanced = bool(part.strip())
-                        if advanced:
+                        if buffer.feed(part):
                             clock.reschedule(min(deadline, loop.time() + 90))
+                        if buffer.terminal:
+                            break
+                        if loop.time() >= next_log:
+                            report("正在接收模型回复")
+                            next_log = loop.time() + 30
         run.check()
-        text = read_text(bytes(body))
+        report("收到结束信号" if buffer.terminal else "数据流已关闭")
+        text = read_text(bytes(buffer.body))
         if key in text:
             raise ModelError("响应含有敏感信息。")
         with run.job.gate:
@@ -450,6 +521,7 @@ async def _request_job(run, item, prompt):
     except asyncio.CancelledError:
         raise HumanReviewCancelled("任务已停止") from None
     except (TimeoutError, httpx.TimeoutException):
+        report("达到总等待上限" if loop.time() >= deadline else "等待模型进展超时")
         raise ModelError("等待模型回复超时，已发送的请求可能计费。") from None
     except (httpx.HTTPError, ValueError, OSError):
         raise ModelError("服务连接中断，未自动重试。") from None

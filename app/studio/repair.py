@@ -14,7 +14,6 @@ from app.reproduction.models import ReproductionAction
 
 from .jobs import Job, public
 
-CALL_LIMIT = 12
 STALL_LIMIT = 4
 BAD_PATH = "请求的文件超出可读取范围，未访问。"
 REPEATED = "检查代码时重复请求相同的材料，未产生新的修复方案。已提前停止本轮模型调用。"
@@ -191,7 +190,7 @@ class StudioRepair:
             "reads": self.memory.reads,
             "reused": self.memory.reused,
             "facts": self.duplicate_actions,
-            "history": self.trace[-CALL_LIMIT:],
+            "history": self.trace[-12:],
         }
 
     def event(self, kind, text):
@@ -209,7 +208,6 @@ class StudioRepair:
             "repository_path": "repo/",
             "checkout": _fact(self.checkout),
             "evidence": self.memory.summary(),
-            "remaining_requests": CALL_LIMIT - self.calls,
             "recent_actions": self.trace[-8:],
             "consecutive_no_progress": self.stalls,
             "next_action": "使用 evidence 中已读取的版本及内容。只能修改 Dockerfile。修复后构建，不得原样重复失败构建。"
@@ -252,7 +250,7 @@ class StudioRepair:
             "环境修复",
             "实验镜像构建失败，训练尚未开始。"
             + (failure[:250] + "。" if failure else "")
-            + f"可用模型分析构建日志与相关代码，最多 {CALL_LIMIT} 次模型请求，可能收费。修改后的构建内容需再次确认。",
+            + "可用模型分析构建日志与相关代码，可能收费。修改后的构建内容需再次确认。",
             ["repair", "finish"],
         )
         self.authorized = choice["action"] == "repair"
@@ -276,7 +274,7 @@ class StudioRepair:
             return self._stop(
                 "build_failed", "已保留构建日志和环境方案，尚未进行模型修复。"
             )
-        while self.calls < CALL_LIMIT:
+        while True:
             self.job.check()
             if self.stalls >= STALL_LIMIT:
                 if self.memory.missing:
@@ -288,7 +286,7 @@ class StudioRepair:
             self.calls += 1
             self.job.log(
                 "环境修复",
-                f"正在核对修复方案 · 模型请求 {self.calls}/{CALL_LIMIT}",
+                f"正在核对修复方案 · 已请求模型 {self.calls} 次",
                 build_progress=self.counts(),
             )
             try:
@@ -358,6 +356,3 @@ class StudioRepair:
             self.stalls = 0
             self.trace.append(action.action)
             return action.model_dump_json()
-        return self._stop(
-            "calls", "本轮模型请求已达到上限，保留现有方案，未继续计费请求。"
-        )

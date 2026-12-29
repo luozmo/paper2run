@@ -23,7 +23,7 @@ from app.reproduction import (
 from scripts import run_paper as cli
 
 from . import input_investigation, input_tools, input_observer
-from . import reader, data_inputs, experiments, ndp, recovery, repository
+from . import reader, data_inputs, experiments, recovery, repository
 from .jobs import Job, save_json
 from .repair import StudioRepair
 
@@ -77,7 +77,6 @@ def review(job: Job, agent, context, text: str, *, draft=None):
                 human_feedback=feedback,
                 previous_plan=previous,
             )
-        draft = None
         job.check()
         selected = context.report.selected_repo_url or ""
         if plan.repository_url.lower().rstrip("/").removesuffix(
@@ -97,6 +96,7 @@ def review(job: Job, agent, context, text: str, *, draft=None):
             overview[key].update(detail)
         if draft and job.state.get("experiment_notes"):
             overview = job.state["experiment_notes"]
+        draft = None
         answer = job.ask(
             "复现计划",
             "请确认这次复现的实验",
@@ -109,7 +109,8 @@ def review(job: Job, agent, context, text: str, *, draft=None):
         )
         if answer["action"] == "approve":
             if answer.get("experiments"):
-                job.update(queue_selection=answer["experiments"], queue_plan=doc, queue_mode=answer.get("mode","paper"))
+                job.update(queue_selection=answer["experiments"], queue_plan=doc,
+                           queue_mode=answer.get("mode","paper"), experiment_minutes=answer["experiment_minutes"])
             if ids:
                 plan = cli._select_reproduction_candidate(plan, answer["value"])
             save_json(planning / "reproduction_plan.json", plan.model_dump(mode="json"))
@@ -124,6 +125,36 @@ def review(job: Job, agent, context, text: str, *, draft=None):
             )
             return plan
         previous, feedback = plan, answer["value"]
+
+
+def prepare_selected(job, agent, context, plan):
+    key = plan.selected_experiment_id
+    notes = job.state.get("experiment_notes", {})
+    if not notes.get(key, {}).get("needs_detail"):
+        return plan
+    if not agent:
+        raise ValueError("请先连接模型服务以生成单项方案。")
+    from app.pdf_loader import load_pdf
+    from .queueing import protocol
+    job.log("复现计划", f"正在核实 {plan.experiment_name} 的数据、步骤和预期产出。")
+    text = "\n\n".join(page.text for page in load_pdf(job.directory / "paper.pdf").pages)
+    folder = job.workspace / "planning"
+    plan, hints = reader.detail(agent, context.report, text, plan, folder)
+    item = next(c for c in plan.experiment_candidates if c.candidate_id == key)
+    note = dict(notes[key], needs_detail=False)
+    previous = note.get("repetitions") or {}
+    rule = protocol(item.model_dump(), {**previous, **{k:v for k,v in hints.items() if v is not None}})
+    if not rule["known"]:
+        rule["count"] = None
+    note["repetitions"] = rule
+    note["data"] = experiments.overview(plan, context.repository_path)[key].get("data", {})
+    doc = plan.model_dump(mode="json")
+    save_json(folder / "reproduction_plan.json", doc)
+    save_json(folder / f"detail-{hashlib.sha256(key.encode()).hexdigest()[:24]}.json", doc)
+    job.log("实验执行" if job.state.get("queue") else "环境准备",
+            f"已保存 {plan.experiment_name} 的详细方案。",
+            plan=doc, queue_plan=doc, experiment_notes={**notes, key:note})
+    return plan
 
 
 def _checked_build(job: Job, approved: str, build):
@@ -253,7 +284,7 @@ def _check_mount(spec, repo):
 
 
 def _confirm_execution(
-    job, context, plan, tag, spec, modules, trial_check, setup, resumed, agent
+    job, context, plan, tag, spec, modules, setup, resumed, agent
 ):
     repo = context.repository_path
     if modules.runner or (spec.mounts and spec.mounts[0].read_only):
@@ -265,8 +296,6 @@ def _confirm_execution(
         )
         if _load_execution(job, plan, tag) != spec:
             raise ValueError("保存的实验规格发生变化，已暂停。")
-        if trial_check:
-            trial_check()
             review = data_inputs.Review("none", "示例实验使用内置数据生成流程。")
         else:
             if previous and previous.info.get("observation"):
@@ -359,8 +388,6 @@ def _confirm_execution(
             question = "当前版本只支持准备数据。请使用整合版运行实验。"
         elif not spec.experiment_command:
             question = "只检查启动条件，尚未选择实验入口。"
-        if trial_check:
-            question = "使用 CPU 训练一轮，容器离线运行。"
         if not review.ready:
             question = "数据核对尚未完成。已保留计划和环境。"
             actions = ["recheck", "finish"]
@@ -396,8 +423,7 @@ def _confirm_execution(
         if (
             not job.current.started
             and review.kind == "unknown"
-            and not trial_check
-            and (job.state.get("consent") or (job.state.get("investigation") or {}).get("calls", 0) >= 6)
+            and job.state.get("consent")
         ):
             job.update(
                 execution=details,
@@ -591,6 +617,7 @@ def plan_and_run(job: Job, agent, context, text: str, *, resuming=None, setup=No
         if running:
             from .environments import build_guard
             build_guard(setup, job.workspace)
+        plan = prepare_selected(job, agent, context, plan)
         job.log("环境计划", "正在准备实验环境方案")
         env = agent.plan_environment(
             reproduction_plan=plan,
@@ -716,7 +743,7 @@ def _prepare_image(job, agent, context, plan, tag, env, path, setup):
             job.check()
             if watch:
                 watch()
-        token = build_watch.set(check_progress if watch else None)
+        token = build_watch.set(check_progress)
         try:
             result = session.build(original, folder, image)
             check_failure(result, folder)
@@ -778,7 +805,6 @@ def _execute(
     env=None,
     saved_spec=None,
     setup=None,
-    trial_check=None,
 ):
     available = capacity()
     human = _responder(job)
@@ -794,21 +820,6 @@ def _execute(
     )
     modules = cli._build_reproduction_modules(**args)
     try:
-        if trial_check:
-            from .ndp_trial import COMMAND
-
-            modules = replace(
-                modules,
-                runner=cli.DockerSandboxRunner(
-                    workspace=job.workspace,
-                    repository_path=context.repository_path,
-                    docker_bin=_docker_path(setup),
-                    allow_gpu=False,
-                ),
-                metric_extractor=None,
-                evaluator=None,
-                report_renderer=None,
-            )
         # c94cf8f defaults to 10% unless the composition root passes a tolerance.
         # The shared workflow does not carry this value in its ExperimentSpec.
         if isinstance(
@@ -836,25 +847,8 @@ def _execute(
             )
             if not spec:
                 raise RuntimeError("当前版本未提供实验规格。")
-            if trial_check:
-                spec.experiment_command = list(COMMAND)
-                spec.experiment_subdir = "."
-                spec.pipeline = None
-                spec.command_candidates = []
-                spec.candidate_pipelines = []
-                spec.candidate_subdirs = []
-                spec.warnings = []
-                spec.device = "cpu"
-            else:
-                experiments.choose_command(job, spec, agent=agent, repo=context.repository_path,
-                                           inspection=context.report.repo_inspection)
-            if ndp.epochs(job, spec.experiment_command) and hasattr(
-                spec, "writable_copy"
-            ):
-                spec.writable_copy = True
-                spec.warnings.append(
-                    "NDP 将在容器内副本中写入测试记录。单次运行不能替代论文的多次实验。"
-                )
+            experiments.choose_command(job, spec, agent=agent, repo=context.repository_path,
+                                       inspection=context.report.repo_inspection)
             path = job.workspace / "planning" / "spec.json"
             save_json(path, spec.model_dump(mode="json"))
             job.update(
@@ -868,14 +862,13 @@ def _execute(
             tag,
             spec,
             modules,
-            trial_check,
             setup,
             saved_spec is not None,
             agent,
         )
         if spec is None:
             return
-        if modules.runner and not trial_check and hasattr(cli, "DockerSandboxRunner"):
+        if modules.runner and hasattr(cli, "DockerSandboxRunner"):
             sandbox = cli.DockerSandboxRunner(
                 workspace=job.workspace,
                 repository_path=Path(spec.mounts[0].host_path),
@@ -965,10 +958,6 @@ def _execute(
                     )
                 if not output.verdict:
                     job.log("实验执行", "已保存本次测量，数据使用条件仍需核实。")
-        measured = ndp.evidence(job, spec.experiment_command, output.experiment_run)
-        if measured:
-            save_json(folder / "ndp-check.json", measured)
-            job.update(ndp_check=measured)
         from .reading import publish
 
         reports = publish(job, context.report, plan, job.state.get("experiment_notes"), output)
@@ -996,7 +985,6 @@ def _execute(
         )
         if (
             failed
-            and not trial_check
             and failed.stage in {"smoke_test", "experiment", "dataset"}
         ):
             job.log(

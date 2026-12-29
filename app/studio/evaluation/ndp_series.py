@@ -23,7 +23,7 @@ from threading import Event
 from uuid import uuid4
 
 from app.reproduction import RunRequest
-from app.studio import ndp
+from app.studio.evaluation import ndp
 from app.studio.evaluation.materials import sha256
 from app.studio.jobs import JOB_ID, Job, now, save_json
 from app.studio.provision.windows import actions, detect, docker_bin

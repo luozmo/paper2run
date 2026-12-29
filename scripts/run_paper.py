@@ -1103,8 +1103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reporter.report(
                     "环境 Agent",
                     "启动受控环境修复循环"
-                    f"（最多 {repair_agent.max_steps} 步 / "
-                    f"{repair_agent.max_build_attempts} 次构建）...",
+                    f"（最多 {repair_agent.max_build_attempts} 次构建）...",
                 )
                 image_tag = _build_image_tag(job_dir.name)
                 repair_result = repair_agent.run(

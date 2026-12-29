@@ -52,9 +52,7 @@ function item(j, c, checked, count) {
         ["依据", x.source],
         [
           "结果比较",
-          !x.goal ? "" : j.trial
-            ? "仅验证单轮流程"
-            : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
+          !x.goal ? "" : `使用本次测量值与论文参考值比较，相对容差 ${percent(j.plan.tolerance_relative)}`,
         ],
       ])}
     </details>
@@ -76,16 +74,13 @@ export function experimentChoices(j, btn) {
   }
   const editable = j.prompt.actions.includes("revise");
   const commit =
-    j.source === "import" ? "保存所选计划" : j.trial ? "确认实验" : "开始复现";
+    j.source === "import" ? "保存所选计划" : "开始复现";
   const effect =
     j.source === "import"
       ? "只保存选择，不执行"
-      : j.trial
-        ? "下一步核对本机环境"
-        : "自动准备实验环境、核对数据并运行。使用本机计算资源，可随时停止。";
-  return `<div class="spread exp-top"><h2>${j.trial ? "确认单轮试跑" : "选择实验"}</h2>
+      : "自动准备实验环境、核对数据并运行。使用本机计算资源，可随时停止。";
+  return `<div class="spread exp-top"><h2>选择实验</h2>
  ${editable ? `<button class="link" data-click="revise">${icon("sliders-horizontal")}修改计划</button>` : ""}</div>
- ${j.trial ? `<p class="sub">预设计划 · 只验证一轮训练与测试，不调用模型。</p>` : ""}
  ${
    list.length > 3
      ? `<div class="experiment-filters"><label class="search">${icon("search")}<input type="search" placeholder="实验、数据集或指标" id="experiment-query" aria-label="搜索实验"></label>
@@ -104,11 +99,15 @@ export function experimentChoices(j, btn) {
    .join("")}
  <p class="empty" id="no-experiment" hidden>没有匹配的实验，请调整搜索条件。</p></div>
  <div class="experiment-decision">
- ${j.queue ? runMode(j.queue.rows) : ""}
+ ${j.queue ? runMode(j.queue.rows, j.queue.experiment_minutes) : ""}
  <div id="comparison-bar" hidden><span></span><button class="link" type="button" id="compare-now">并排对比 ${icon("arrow-right")}</button><button type="button" id="clear-comparison" class="link">清空</button></div>
- <div class="spread"><div><div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div><small>${esc(effect)}</small></div>
- ${btn("approve", commit, "primary", "check")}</div>
- ${j.queue && list.length > 1 ? `<button class="secondary" data-click="queue-all">${icon("play")}依次运行全部实验（${list.length}）</button><small>使用本机计算资源，模型服务可能收费。</small>` : ""}</div>`;
+ ${j.queue ? `<div class="experiment-run">
+   <div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div>
+   <button class="primary" data-click="decide" data-action="approve">${icon("play")}<span>运行选中实验（1）</span></button>
+   ${list.length > 1 ? `<button class="secondary" data-click="queue-all">${icon("play")}<span>依次运行全部实验（${list.length}）</span></button>` : ""}
+   <small>实验将依次使用本机资源，可随时停止。模型服务可能收费。</small>
+ </div>` : `<div class="spread"><div><div id="chosen" aria-live="polite">${chosen(j, checked.candidate_id)}</div><small>${esc(effect)}</small></div>
+ ${btn("approve", commit, "primary", "check")}</div>`}</div>`;
 }
 
 export function chosen(j, id) {
@@ -143,20 +142,22 @@ export function bindExperiments(j) {
     }
     document.querySelector("#no-experiment").hidden = hits > 0;
     if (j.queue) {
-      const n = list.querySelectorAll("[name=candidate]:checked").length;
-      const start = document.querySelector("[data-action=approve]");
+      const selection = list.querySelectorAll("[name=candidate]:checked");
+      const n = selection.length;
+      const start = decision.querySelector("[data-action=approve]");
       start.disabled = n === 0;
-      start.textContent = n > 1 ? "运行选中实验（" + n + "）" : "开始复现";
-      document.querySelector("#chosen").textContent = "已选 " + n + " 项实验";
+      start.querySelector("span").textContent = "运行选中实验（" + n + "）";
+      decision.querySelector("#chosen").innerHTML =
+        n === 1 ? chosen(j, selection[0].value) : `<b>已选 ${n} 项实验</b>`;
       return;
     }
     const hidden = !!list.querySelector(
       ".experiment-row[hidden] input[name=candidate]:checked",
     );
     document.querySelector("[data-action=approve]").disabled = hidden;
-    const chosen = document.querySelector("#chosen");
-    chosen.classList.toggle("filtered-out", hidden);
-    chosen.querySelector("span").textContent = hidden
+    const summary = document.querySelector("#chosen");
+    summary.classList.toggle("filtered-out", hidden);
+    summary.querySelector("span").textContent = hidden
       ? "已选实验不在筛选结果中，请重新选择或清除筛选"
       : describe(
           j,

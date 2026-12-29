@@ -1,8 +1,6 @@
 import { esc, icon, when, sourceName, active, status } from "./ui.js";
-import { live, batchState } from "./series.js";
-
-const rowState = (j) => (j.series ? batchState(j.series) : j.status);
-const currentJob = (j) => active(j) || live(j.series);
+const rowState = (j) => j.status;
+const currentJob = active;
 
 const next = (j) =>
   j.status === "waiting"
@@ -13,22 +11,6 @@ const next = (j) =>
         ? "打开任务"
         : "查看结果";
 function jobRow(j) {
-  if (j.series) {
-    const r = j.series;
-    const state = rowState(j);
-    const label =
-      r.status === "completed"
-        ? "已核验"
-        : r.status === "paused"
-          ? "已暂停"
-          : live(r)
-            ? "进行中"
-            : "已中断";
-    return `<a href="#/series/${j.id}/${r.id}" class="record">
-    <span class="record-icon pdf">${icon("file-text")}</span>
-    <span class="record-label"><strong>${esc(j.title)}</strong><small>${r.origin === "import" ? "历史实测" : "正式实验"} · 一维正弦回归 · 已完成 ${r.completed} / 5 组</small></span>
-    <span class="status ${state}">${label}</span><time>${when(j.updated)}</time><span class="next">${state === "finished" ? "查看结果" : live(r) ? "查看进度" : "查看并继续"} ${icon("chevron-right")}</span></a>`;
-  }
   return `<a href="#/job/${j.id}" class="record">
  <span class="record-icon ${j.source}">${icon(j.source === "import" ? "file-json" : "file-text")}</span>
  <span class="record-label"><strong>${esc(j.title)}</strong><small>${esc([j.sample ? "示例论文" : sourceName[j.source], j.experiment, j.stage].filter(Boolean).join(" · "))}</small></span>

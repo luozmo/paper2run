@@ -11,7 +11,7 @@ from test_studio_team import REPO, _at, _build, _reply, mock_team  # noqa: F401
 
 from app.studio import recovery, repository
 from app.studio.jobs import Job, save_json
-from app.studio.repair import CALL_LIMIT, Evidence
+from app.studio.repair import Evidence
 
 
 def sample_files(data):
@@ -83,7 +83,7 @@ def test_stuck_across_files_never_rebuilds_same_recipe(request):
     assert state["blocker"] == "cycle"
     assert state["build_progress"]["reads"] == 5
     assert state["build_progress"]["reused"] == 4
-    assert state["build_progress"]["calls"] == 9 < CALL_LIMIT
+    assert state["build_progress"]["calls"] == 9
     assert len(data.builds) == 1 and len(data.turns) == 11 and not data.commands
     assert "重复" in state["error"]
     assert "exceeded" not in state["error"]

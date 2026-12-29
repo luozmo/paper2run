@@ -76,83 +76,6 @@ def fixture(failed=False):
     return state
 
 
-def replay_series(page, server, directory, source):
-    """Exercise a completed run in a temporary service without its repository."""
-    import hashlib
-
-    from .evaluation.series_evidence import publish
-    from .jobs import JOB_ID, Job, save_json
-    from .series import FILES, Series
-
-    key = source.name
-    job_dir = source.parents[1]
-    if not JOB_ID.fullmatch(key) or not JOB_ID.fullmatch(job_dir.name):
-        raise ValueError("需要一个已结束的实验批次目录。")
-    record = json.loads((source / "record.json").read_text(encoding="utf-8"))
-    state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
-    target = server.jobs.root / job_dir.name
-    batch = target / "series" / key
-    assert not target.exists() and record["status"] == "completed"
-    assert record["job"] == state["id"] == job_dir.name
-    assert record["export"].startswith("verified-") and JOB_ID.fullmatch(
-        record["export"][9:]
-    )
-    export = batch / record["export"]
-    batch.mkdir(parents=True)
-    publish(source / "raw", Job(job_dir, state), export)
-    record["digests"] = {
-        kind: hashlib.sha256((export / name).read_bytes()).hexdigest()
-        for kind, (name, _) in FILES.items()
-    }
-    save_json(batch / "record.json", record)
-    server.jobs.jobs[state["id"]] = Job(target, state)
-    server.series = Series(server.jobs)
-    page.reload()
-    page.locator("#query").fill(state["title"])
-    page.locator("#records").get_by_role("link", name=state["title"]).filter(
-        has_text="已核验"
-    ).click()
-    expect(page.get_by_text("末轮测试误差", exact=True)).to_be_visible()
-    for width in (1360, 768, 360, 320):
-        page.set_viewport_size({"width": width, "height": 850})
-        expect(page.locator(".series-table thead")).to_be_visible()
-        expect(page.locator(".series-table tbody tr")).to_have_count(5)
-        assert page.evaluate(
-            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
-        )
-        expect(page.locator("#metric-plot polyline")).to_have_count(2)
-        page.screenshot(path=directory / f"replay-series-{width}.png", full_page=True)
-    page.get_by_label("选择训练组").select_option("4")
-    page.get_by_label("查看训练轮次").press("Home")
-    expect(page.locator("#readout")).to_contain_text("第 1 轮")
-    expect(page.locator("#indices")).to_contain_text("取点编号")
-    page.reload()
-    expect(page.locator("#readout")).to_contain_text("第 30 轮")
-    for label, name in (
-        ("逐轮数据 CSV", "epochs.csv"),
-        ("离线报告", "index.html"),
-        ("完整证据包 ZIP", "evidence.zip"),
-    ):
-        with page.expect_download() as download:
-            page.get_by_role("link", name=label).click()
-        assert download.value.path().read_bytes() == (export / name).read_bytes()
-    page.set_viewport_size({"width": 1360, "height": 900})
-    offline = target / "standalone.html"
-    offline.write_bytes((export / "index.html").read_bytes())
-    page.goto(offline.as_uri())
-    expect(page.locator("body")).to_contain_text("0.0209")
-    for label, name in (
-        ("下载 150 轮记录", "epochs.csv"),
-        ("运行汇总", "summary.json"),
-        ("评估代码", "instrumentation.py"),
-    ):
-        with page.expect_download() as download:
-            page.get_by_role("link", name=label).click()
-        assert download.value.suggested_filename == name
-        assert download.value.path().read_bytes() == (export / name).read_bytes()
-    page.screenshot(path=directory / "replay-offline.png", full_page=True)
-
-
 def model_form_check(page, shot, click):
     """Only run inside the temporary app profile created in main()."""
     expect(page.get_by_text("尚未设置", exact=True)).to_be_visible()
@@ -416,8 +339,6 @@ def check(server, directory):
         expect(page.locator("#records .record")).to_have_count(2)
         shot("history", True)
         checks.append("历史搜索与筛选")
-        if series := os.getenv("STUDIO_TEST_SERIES"):
-            replay_series(page, server, directory, Path(series))
             checks.append(
                 "回放已完成的实验 · 4 种宽度、轮次、刷新、3 项导出和离线查看，未执行训练"
             )

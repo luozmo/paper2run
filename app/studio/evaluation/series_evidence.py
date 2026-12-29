@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from app.studio import ndp, ndp_trial
+from app.studio.evaluation import ndp, ndp_trial
 from app.studio.evaluation import ndp_report, ndp_series
 from app.studio.evaluation.ndp_report import read_file, read_json
 from app.studio.jobs import JOB_ID, Job

@@ -1,15 +1,67 @@
-"""Bound automatic work for one experiment attempt, never a paper's lifetime."""
+"""Per-experiment wall time and independent request statistics."""
 
-EXPERIMENT = 12
+from contextlib import contextmanager
+import threading
+import time
+import math
+
+DEFAULT_MINUTES = 60
 
 
-class Exhausted(RuntimeError):
-    def __init__(self, reason=None):
-        super().__init__(reason or "本次未能完成实验准备，已保存尝试记录。")
+def minutes(value):
+    if type(value) is not int or value not in (10, 30, 60, 120, 180):
+        raise ValueError("请选择有效的每项实验时限。")
+    return value
 
 
-def available(run):
-    return max(0, EXPERIMENT - getattr(run, "attempt_calls", 0))
+class ExperimentTimeout(RuntimeError):
+    pass
+
+
+def expired(run):
+    return run.deadline is not None and time.monotonic() >= run.deadline
+
+
+def seconds_left(run, fallback):
+    if getattr(run, "deadline", None) is None:
+        return fallback
+    run.check()
+    return max(1, math.ceil(run.deadline - time.monotonic()))
+
+
+@contextmanager
+def experiment(run, limit):
+    seconds = minutes(limit) * 60
+    deadline = time.monotonic() + seconds
+    interrupted = False
+
+    def interrupt():
+        nonlocal interrupted
+        with run.job.gate:
+            if run.deadline is deadline and run.job.current is run:
+                interrupted = True
+                run.job.gate.notify_all()
+                if run.cancel:
+                    run.cancel()
+
+    timer = threading.Timer(seconds, interrupt)
+    timer.daemon = True
+    with run.job.gate:
+        run.check()
+        run.deadline = deadline
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        with run.job.gate:
+            timed_out = interrupted or expired(run)
+            run.deadline = None
+            run.cancel = None
+            run.remote = False
+            run.check()
+        if timed_out:
+            raise ExperimentTimeout(f"已达到本项实验的 {limit} 分钟时限。") from None
 
 
 def charge(job):
@@ -20,9 +72,6 @@ def charge(job):
         # Historical counts are telemetry only. Never deduct them from a new run.
         updates = {"model_calls": state.get("model_calls", 0) + 1}
         if key:
-            if not available(job.current):
-                raise Exhausted()
-            job.current.attempt_calls += 1
             counts = dict(state.get("experiment_calls", {}))
             counts[key] = counts.get(key, 0) + 1
             updates["experiment_calls"] = counts

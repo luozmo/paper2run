@@ -67,3 +67,20 @@ def test_no_mirror_for_denied_request(monkeypatch,tmp_path):
     with pytest.raises(httpx.HTTPStatusError):
         agent_sources.fetch(dict(url="https://raw.githubusercontent.com/org/proj/main/example.csv"),tmp_path,lambda:None)
     assert len(calls)==1
+
+
+def test_file_not_found_and_api_limit_both_reach_agent(monkeypatch, tmp_path):
+    def send(req):
+        if req.url.host == "raw.githubusercontent.com":
+            return httpx.Response(404)
+        assert req.url.host == "api.github.com"
+        return httpx.Response(403, headers={"X-RateLimit-Remaining": "0"})
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(send), **kw))
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        agent_sources.fetch({"url":"https://raw.githubusercontent.com/org/proj/main/example.csv"}, tmp_path, lambda:None)
+    reason = agent_run.failure_reason(error.value)
+    assert "raw.githubusercontent.com HTTP 404" in reason
+    assert "api.github.com HTTP 403" in reason
+    assert "剩余请求为零" in reason

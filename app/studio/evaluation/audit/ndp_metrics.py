@@ -77,7 +77,7 @@ def audit(file: Path) -> dict:
     from app.models import Evidence
     from app.reproduction import RunResult
     from app.reproduction.models import MetricObservation
-    from app.studio.ndp_trial import trial_plan
+    from app.studio.evaluation.ndp_trial import trial_plan
 
     target = trial_plan().metric
     evaluator = DefaultReproductionEvaluator()

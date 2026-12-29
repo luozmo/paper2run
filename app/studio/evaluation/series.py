@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .jobs import JOB_ID, Conflict, Job, Jobs, now, public, save_json
+from ..jobs import JOB_ID, Conflict, Job, Jobs, now, public, save_json
 
 BUSY = {"running", "pausing", "publishing"}
 RETRY = {"paused", "interrupted", "error"}
@@ -46,7 +46,7 @@ def _digest(path: Path) -> str:
 
 
 def _publish(job: Job, key: str, source: Path) -> dict:
-    from .evaluation.series_evidence import publish
+    from .series_evidence import publish
 
     # A crash during export must not replace a previously verified export.
     export = "verified-" + uuid.uuid4().hex[:16]
@@ -205,8 +205,8 @@ class Series:
         return {}
 
     def prepare(self, job: Job, key: str) -> dict:
-        from .evaluation.ndp_series import cli
-        from .evaluation.series_evidence import verify_trial
+        from .ndp_series import cli
+        from .series_evidence import verify_trial
 
         with self.jobs.lock:
             row = self._check(job, key)
@@ -312,7 +312,7 @@ class Series:
                 )
 
         try:
-            from .evaluation.ndp_series import execute
+            from .ndp_series import execute
 
             raw = _folder(job, key, "raw")
             if not (raw / "summary.json").is_file():

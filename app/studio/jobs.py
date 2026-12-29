@@ -51,6 +51,9 @@ def save_json(path: Path, value: object) -> None:
         temp.replace(path)
 
 
+from . import budget
+
+
 class Run:
     def __init__(self, job):
         self.job = job
@@ -60,18 +63,21 @@ class Run:
         self.cancel = None
         self.remote = False
         self.started = False
-        self.attempt_calls = 0
+        self.deadline = None
 
     def register_cancel(self, callback):
         with self.job.gate:
             self.cancel = callback
-            if self.cancelled.is_set() and callback:
+            stopped = self.cancelled.is_set() or budget.expired(self)
+            if stopped and callback:
                 callback()
-            return self.cancelled.is_set()
+            return stopped
 
     def check(self):
         if self.cancelled.is_set() or self.job.current is not self:
             raise HumanReviewCancelled("任务已由用户停止")
+        if budget.expired(self):
+            raise budget.ExperimentTimeout()
 
 
 active_run = ContextVar("active_run", default=None)
@@ -175,7 +181,7 @@ class Job:
                 lambda: (
                     self.reply is not None
                     or self.state["status"] in {"stopping", "stopped"}
-                    or (active_run.get() and active_run.get().cancelled.is_set())
+                    or (active_run.get() and (active_run.get().cancelled.is_set() or budget.expired(active_run.get())))
                 )
             )
             self.check()
@@ -215,6 +221,7 @@ class Job:
                     raise ValueError("请选择有效的实验。")
                 reply["experiments"] = options
                 reply["mode"] = body.get("mode","paper")
+                reply["experiment_minutes"] = budget.minutes(body.get("experiment_minutes", budget.DEFAULT_MINUTES))
             self.reply = reply
             if action == "approve" and self.current and self.state.get("consent"):
                 self.current.started = True

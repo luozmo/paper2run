@@ -178,6 +178,8 @@ class DockerSandboxRunner:
         self.log_limit_bytes = log_limit_bytes
         if min(cpus, memory_mb, pids) < 1:
             raise ValueError("资源限制必须大于零")
+        self.memory_mb = memory_mb
+        self.tmp_mb = 256
         self.limits = ["--cpus", str(cpus), "--memory", f"{memory_mb}m",
                        "--memory-swap", f"{memory_mb}m", "--pids-limit", str(pids)]
 
@@ -212,7 +214,7 @@ class DockerSandboxRunner:
             self.docker, "run", "--rm", "--name", name, "--pull=never",
             "--network=none", "--read-only", "--cap-drop=ALL", "--log-driver=none",
             "--security-opt=no-new-privileges", "--user=65534:65534",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,size={self.tmp_mb}m,mode=1777",
             "--no-healthcheck", "--init", *self.limits, "--workdir", workdir,
         ]
         seen = set()

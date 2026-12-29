@@ -50,7 +50,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
     from unittest.mock import Mock
     from playwright.sync_api import sync_playwright
 
-    base, _, _ = endpoint
+    base, _, replies = endpoint
     with pymupdf.open() as pdf:
         pdf.new_page().insert_text((30, 42), "Local test paper " + REPO)
         content = pdf.tobytes()
@@ -85,6 +85,16 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         boxes.first.wait_for()
         assert boxes.count() == 2
         assert "论文目标" not in page.locator("#experiment-list").inner_text()
+        limit = page.locator("#experiment-minutes")
+        assert limit.input_value() == "60"
+        assert limit.locator("option").count() == 5
+        limit.select_option("10")
+        import json
+        replies.extend([json.dumps(dict(
+            metrics=[], expected_outputs=["图表"], steps=[dict(id="1",goal="test")],
+            success_definition="curve", tolerance_relative=0.01,
+            tolerance_reason="not used", repetitions=dict(count=1)
+        ))] * 2)
         boxes.first.uncheck()
         assert page.locator("[data-action=approve]").is_disabled()
         monkeypatch.setattr(windows, "probe", lambda: dict(
@@ -100,6 +110,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         def run_item(parent, child, plan, context, setup, agent, queue, row):
             ran.append(row["id"])
             if scenario=="midrun" and len(ran)==1:
+                row["agent_progress"]="正在核实绘图依赖。"
                 row["runs"]=[dict(value=76.54,unit="%")]
                 row["policy"].update(known=True,count=2,aggregate="mean")
                 row["current"]=2
@@ -121,28 +132,30 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             try:
                 page.reload()
                 page.locator("[data-click=queue-pause]").wait_for()
+                assert "正在核实绘图依赖" in page.locator(".agent-progress").inner_text()
                 assert not page.locator("[data-click=queue-remove]").count()
                 assert "第 1 项，共" not in page.locator(".queue").inner_text()
                 assert page.locator(".queue-order li").count()==2
                 version=session.job.snapshot()["version"]
-                assert client.post(f"/api/jobs/{key}/queue",json=dict(action="remove",ids=["A"],version=version)).status_code==409
+                assert client.post(f"/api/jobs/{key}/queue",json=dict(action="remove",ids=["E1"],version=version)).status_code==409
                 page.locator("[data-click=queue-pause]").click()
                 assert session.job.snapshot()["queue"]["pause"]
             finally:
                 release.set()
             assert session.job.current.done.wait(10)
             page.reload()
-            page.locator('[data-click=queue-remove][data-id=A]').click()
-            page.locator('[data-click=queue-remove][data-id=A]').wait_for(state="detached")
+            assert "正在核实绘图依赖" in page.locator(".agent-progress").inner_text()
+            page.locator('[data-click=queue-remove][data-id=E1]').click()
+            page.locator('[data-click=queue-remove][data-id=E1]').wait_for(state="detached")
             page.reload()
             page.locator(".queue-item").first.wait_for()
             assert "已保留进度" in page.locator(".queue-item").first.inner_text()
             assert "1 / 2 次" in page.locator(".queue-item").first.inner_text()
-            assert session.job.snapshot()["queue"]["order"]==["B"]
+            assert session.job.snapshot()["queue"]["order"]==["E2"]
             page.locator("[data-click=queue-resume]").click()
             page.get_by_text("已完成 1 / 2 项").wait_for()
-            assert ran==["A","B"]
-            saved=session.job.snapshot()["queue"]["rows"]["A"]
+            assert ran==["E1","E2"]
+            saved=session.job.snapshot()["queue"]["rows"]["E1"]
             assert saved["runs"]==[dict(value=76.54,unit="%")]
             assert not page.locator("[data-click=queue-resume]").count()
             assert not errors
@@ -150,7 +163,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             return
         assert session.job.current.done.wait(15)
         state = session.job.snapshot()
-        assert state["queue"]["order"] == ["A", "B"]
+        assert state["queue"]["order"] == ["E1", "E2"]
         assert "model_call_limit" not in state
         assert "experiment_call_limit" not in state
         assert len(state["queue"]["rows"]) == 2
@@ -166,16 +179,17 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         picks=page.locator("[name=queue-pick]")
         remove=page.locator("[data-click=queue-remove]")
         assert start.is_disabled()
+        assert limit.input_value() == "10"
         assert remove.count()==2
         assert not page.locator("[name=queue-pick]:checked").count()
         if scenario in ("remove","empty"):
             with page.expect_request("**/queue") as removed:
                 remove.first.click()
-            page.locator('[data-click=queue-remove][data-id=A]').wait_for(state="detached")
+            page.locator('[data-click=queue-remove][data-id=E1]').wait_for(state="detached")
             assert client.post(f"/api/jobs/{key}/queue",json=removed.value.post_data_json).status_code==409
             page.reload()
             remove.first.wait_for()
-            assert remove.count()==1 and remove.first.get_attribute("data-id")=="B"
+            assert remove.count()==1 and remove.first.get_attribute("data-id")=="E2"
             assert not ran
             if scenario=="empty":
                 remove.first.click()
@@ -189,6 +203,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         elif scenario!="remove":
             picks.last.check()
             assert "（1）" in start.inner_text()
+        limit.select_option("120")
         with page.expect_request("**/queue") as single:
             if scenario=="single":
                 page.locator("[data-click=queue-one]").last.click()
@@ -196,15 +211,17 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
                 page.locator("[data-click=queue-resume]").click()
             else:
                 start.click()
+        assert single.value.post_data_json["experiment_minutes"] == 120
         if scenario!="remove":
-            assert single.value.post_data_json["ids"] == ["B"]
+            assert single.value.post_data_json["ids"] == ["E2"]
         page.get_by_text("已完成 1 / 2 项").wait_for()
-        assert ran == ["B"]
+        assert ran == ["E2"]
         page.reload()
         start.wait_for()
         assert start.is_disabled()
+        assert limit.input_value() == "120"
         if scenario in ("single","switch"):
-            assert remove.count()==1 and remove.first.get_attribute("data-id")=="A"
+            assert remove.count()==1 and remove.first.get_attribute("data-id")=="E1"
             assert not page.locator("[name=queue-pick]:checked").count()
             page.locator("[data-click=queue-resume]").click()
         else:
@@ -212,7 +229,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
             picks.first.check()
             start.click()
         page.get_by_text("已完成 2 / 2 项").wait_for()
-        assert ran == ["B", "A"]
+        assert ran == ["E2", "E1"]
         row = page.locator(".queue-item").first
         assert "76.54" not in row.inner_text()
         assert "实验条件需要核实" not in row.inner_text()
@@ -238,7 +255,7 @@ def test_upload_queue(tmp_path, endpoint, monkeypatch, scenario):
         assert (
             client.post(
                 f"/api/jobs/{key}/decide",
-                json=dict(action="approve", value="A", prompt=waiting["prompt"]["id"]),
+                json=dict(action="approve", value="E1", prompt=waiting["prompt"]["id"]),
             ).status_code
             == 409
         )

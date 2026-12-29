@@ -81,6 +81,7 @@ def export(job, mode):
             "数据集",
             "运行序号",
             "随机种子",
+            "运行方案",
             "指标",
             "实测值",
             "单位",
@@ -198,6 +199,7 @@ def export(job, mode):
                             dataset,
                             index + 1,
                             seed,
+                            run.get("method", ""),
                             label,
                             value,
                             unit,
@@ -210,6 +212,7 @@ def export(job, mode):
                     (
                         index + 1,
                         seed if seed is not None else "—",
+                        run.get("method", "—"),
                         label,
                         _text(value) + unit if value is not None else "—",
                     )
@@ -232,7 +235,7 @@ def export(job, mode):
                     doc.add_paragraph("文件缺失或内容已变化，未收录。")
         if records:
             doc.add_heading("逐次运行记录", 2)
-            _table(doc, ["序号", "种子", "测量项目", "结果"], records)
+            _table(doc, ["序号", "种子", "运行方案", "测量项目", "结果"], records)
         entries.append(
             dict(
                 group=group,
@@ -242,6 +245,7 @@ def export(job, mode):
                 requested=rule["count"] if rule["known"] else None,
                 quick=row.get("quick", False),
                 runs=times,
+                methods=[r.get("method") for r in row["runs"]],
                 metrics=measures,
                 references=[
                     {k: m.get(k) for k in ("name", "paper_value", "unit")}
