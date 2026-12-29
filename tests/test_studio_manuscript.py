@@ -57,6 +57,20 @@ def test_report_uses_agent_and_invalidates_on_new_observation(job):
         export(job, "report")
 
 
+def test_approximation_is_disclosed_even_when_prose_omits_it(job):
+    note = "Fixed independent holdout"
+    job.state["queue"]["rows"]["a"]["runs"][0]["deviation"] = note
+    def author(prompt, *args):
+        assert note in prompt
+        return answer()
+    m.write(job, author)
+    doc = Document(io.BytesIO(export(job, "report")[0]))
+    assert any(note in p.text for p in doc.paragraphs)
+    with zipfile.ZipFile(io.BytesIO(export(job, "data")[0])) as bundle:
+        assert note in bundle.read("measurements.csv").decode("utf-8-sig")
+        assert note in bundle.read("experiments.json").decode()
+
+
 def test_invalid_draft_keeps_data_available(job):
     m.write(job, lambda *args: "broken")
     assert job.state["report_error"]

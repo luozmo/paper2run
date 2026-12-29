@@ -79,6 +79,7 @@ def evidence(job, state):
                     record["missing"] = True
                 files.append(record)
             runs.append(dict(seed=run.get("seed"), method=run.get("method"), files=files,
+                             deviation=run.get("deviation"),
                              condition=run.get("condition"), repetition=run.get("repetition"),
                              image=run.get("image_tag"),
                              points=[dict(name=m["name"], value=m["value"], unit=m.get("unit") or "")
@@ -170,11 +171,12 @@ def prompt(state, groups):
     inputs = {}
     for k, g in groups.items():
         inputs[k] = {field: val for field, val in g.items() if field not in ("paper", "runs", "image")}
-        inputs[k]["runs"] = [{f: r[f] for f in ("seed", "method", "condition", "repetition")} for r in g["runs"]]
+        inputs[k]["runs"] = [{f: r[f] for f in ("seed", "method", "condition", "repetition", "deviation")} for r in g["runs"]]
         inputs[k]["evidence"] = {a: v for a, v in values.items() if a.startswith(k + ".")}
         inputs[k]["figures"] = {a: g["runs"][i]["files"][j]["name"]
                                 for a, (key, i, j) in pictures.items() if k == key}
     guidance = "conditions 列明同一问题下的配置，runs 按 R 序号记录配置编号和重复序号。比较不同配置的实测差异，明确缺失配置，不得混合求均值。\n"
+    guidance += "逐项披露 runs 中的 deviation，解释备选方法与论文的差异、可比性和局限。近似实验只回答可支持的研究问题，不能当作同条件复现或与论文值直接判定达标。\n"
     return PROMPT + guidance + json.dumps(_redact({"paper": state.get("title"), "groups": inputs}), ensure_ascii=False)
 
 

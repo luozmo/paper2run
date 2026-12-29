@@ -544,7 +544,7 @@ def drive(job, setup, agent=None, context=None):
                     job.update(stage="实验执行")
                 phase = "实验选择"
                 plan = (
-                    team.cli._select_reproduction_candidate(base, key)
+                    team.selected_plan(job, base, key)
                     if base.experiment_candidates
                     else base
                 )
@@ -769,9 +769,13 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
     labels = row.get("conditions")
 
     def save_points(points, recipe):
-        identity = json.dumps([row.get("image"), recipe], sort_keys=True)
+        from .agent_run import progress_text
+        deviation = progress_text(recipe.get("deviation"))
+        identity = json.dumps([row.get("image"), {k:v for k,v in recipe.items() if k != "deviation"}], sort_keys=True)
         method = hashlib.sha256(identity.encode()).hexdigest()[:12]
         for point in points:
+            if deviation:
+                point["deviation"] = deviation
             point["method"] = method
             point["image_tag"] = session.spec.image_tag if labels else row.get("spec", {}).get("image_tag")
             row["runs"].append(point)
@@ -790,7 +794,7 @@ def _run_item(parent, child, plan, context, setup, agent, queue, row):
                 break
             session.context["comparison"] = dict(
                 selected=labels, pending=pending, repetition=index+1,
-                saved=[{k: p.get(k) for k in ("condition", "repetition", "seed", "measurements")}
+                saved=[{k: p.get(k) for k in ("condition", "repetition", "seed", "measurements", "deviation")}
                        for p in row["runs"]],
             )
             session.save_partial = save_points

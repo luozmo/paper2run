@@ -49,6 +49,28 @@ def test_interrupted_download_survives_until_saved():
     assert not agent_run.pending_downloads(history,include_network=True)
 
 
+def test_retry_restores_only_selected_detail():
+    from app.reproduction.models import ReproductionPlan
+    from app.studio.team import selected_plan
+    from app.studio.protocol import execution_plan
+    from test_studio_team import _plan
+
+    base = ReproductionPlan.model_validate(_plan())
+    base.steps[0].goal = "unrelated experiment"
+    detail = dict(steps=[dict(id="1", goal="freeze the split")],
+                  success_definition="evaluate held-out samples",
+                  risks=["possible overlap"], tolerance_relative=0.03)
+    job = SimpleNamespace(state={"experiment_notes": {"B": {"protocol_detail": detail}}})
+    selected = selected_plan(job, base, "B")
+    payload = execution_plan(selected)
+    assert payload["steps"][0]["goal"] == "freeze the split"
+    assert payload["risks"] == detail["risks"]
+    assert payload["success_definition"] == detail["success_definition"]
+    assert payload["tolerance_relative"] == 0.03
+    assert "experiment_candidates" not in payload
+    assert base.steps[0].goal == "unrelated experiment"
+
+
 @pytest.mark.parametrize("url",["https://cdn.jsdelivr.net/npm/other","http://cdn.jsdelivr.net/gh/a/b@v1/data",
     "https://cdn.jsdelivr.net/gh/a/b@v1/../file","https://unrelated.example.com/a/b/dev/data"])
 def test_other_hosts_not_included(url):

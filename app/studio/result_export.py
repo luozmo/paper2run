@@ -137,6 +137,9 @@ def _report(state, groups, draft, attachments):
             name += "（历史）"
         rows.append((key, name, len(group["runs"]), f"{available}/{len(files)}" if files else "—"))
     _table(doc, ["组别", "实验", "记录数", "附件收录"], rows, [.65, 3.85, .9, 1.1], False)
+    for key, group in groups.items():
+        for note in dict.fromkeys(r["deviation"] for r in group["runs"] if r.get("deviation")):
+            doc.add_paragraph(f"{key} 近似实验　{_text(note)}")
     missing = [f"{key}/{f['name']}" for key, group in groups.items()
                for run in group["runs"] for f in run["files"] if f.get("missing")]
     if missing:
@@ -149,7 +152,7 @@ def _report(state, groups, draft, attachments):
 def _bundle(state, groups, draft, attachments):
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
-    writer.writerow(["组别", "实验", "数据集", "配置", "配置内重复序号", "记录序号", "随机种子", "运行方案", "指标", "实测值", "单位", "证据编号"])
+    writer.writerow(["组别", "实验", "数据集", "配置", "配置内重复序号", "记录序号", "随机种子", "运行方案", "指标", "实测值", "单位", "证据编号", "与论文条件的差异"])
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for key, group in groups.items():
@@ -159,7 +162,7 @@ def _bundle(state, groups, draft, attachments):
                         key, group["experiment"], group["dataset"], group["conditions"].get(run["condition"]),
                         run["repetition"] or i+1, i + 1, run["seed"],
                         run["method"], point["name"], point["value"], point["unit"],
-                        f"{key}.R{i+1}.M{n}",
+                        f"{key}.R{i+1}.M{n}", run.get("deviation") or "",
                     ]])
                 for j, file in enumerate(run["files"]):
                     if (key, i, j) in attachments:

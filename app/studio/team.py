@@ -128,6 +128,18 @@ def review(job: Job, agent, context, text: str, *, draft=None):
         previous, feedback = plan, answer["value"]
 
 
+def selected_plan(job, base, key):
+    """Select from the current catalog, restoring only this candidate's detail."""
+    plan = cli._select_reproduction_candidate(base, key)
+    note = job.state.get("experiment_notes", {}).get(key, {})
+    if note.get("needs_detail"):
+        return plan
+    detail = note.get("protocol_detail")
+    if detail:
+        return ReproductionPlan.model_validate({**plan.model_dump(), **detail})
+    return plan
+
+
 def prepare_selected(job, agent, context, plan):
     key = plan.selected_experiment_id
     notes = job.state.get("experiment_notes", {})
@@ -152,6 +164,10 @@ def prepare_selected(job, agent, context, plan):
     note["repetitions"] = rule
     note["data"] = experiments.overview(plan, context.repository_path)[key].get("data", {})
     doc = plan.model_dump(mode="json")
+    note["protocol_detail"] = {field: doc[field] for field in (
+        "steps", "success_definition", "tolerance_relative", "tolerance_reason",
+        "risks", "dataset_plan",
+    )}
     save_json(folder / "reproduction_plan.json", doc)
     save_json(folder / f"detail-{hashlib.sha256(key.encode()).hexdigest()[:24]}.json", doc)
     job.log("实验执行" if job.state.get("queue") else "环境准备",

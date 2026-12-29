@@ -24,6 +24,7 @@ def session(tmp_path, monkeypatch, agent, image="example", docker="docker"):
         current=SimpleNamespace(register_cancel=None),
     )
     plan = SimpleNamespace(
+        model_dump=lambda **kwargs: {},
         experiment_name="sum of first N",
         dataset=None,
         targets=[SimpleNamespace(name="sum", unit="")],
@@ -221,6 +222,22 @@ def test_new_session_preserves_history(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="无法获得实验数据"):
         resumed.measure({}, 0)
     assert "missing training input" in agent.run_agent_turn.call_args.args[0]
+
+
+def test_stop_is_reviewed_with_protocol_and_evidence(tmp_path, monkeypatch):
+    agent = Mock()
+    obj = session(tmp_path, monkeypatch, agent)
+    obj.context["execution_plan"] = {"steps": [{"goal": "Use the agreed alternate split"}]}
+    agent.run_agent_turn.side_effect = [
+        json.dumps(dict(stop="Missing split", evidence="No index", barrier="Missing manifest")),
+        json.dumps(dict(run="python score.py", deviation="alternate split")),
+    ]
+    obj.run = Mock(return_value={"value": 1})
+    point, recipe = obj.measure({}, 0)
+    prompt = agent.run_agent_turn.call_args.args[0]
+    assert "Use the agreed alternate split" in prompt and "Missing manifest" in prompt
+    assert "禁止伪造分数、改变算法或数据划分" not in prompt
+    assert point["value"] == 1 and recipe["deviation"] == "alternate split"
 
 
 def test_rejected_recipe_is_returned_to_agent(tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 from .jobs import check_active
+from .protocol import execution_plan
 
 from . import data_inputs, input_tools
 from .provision.model_support.compat import ModelError
@@ -142,6 +143,7 @@ def investigate(job, agent, repo, plan, spec, check, runner, state, observation)
         key: input_tools.excerpt(value) for key, value in check.reads.scripts.items()
     }
     base = dict(
+        execution_plan=execution_plan(plan),
         entry=spec.experiment_command,
         cwd=spec.experiment_subdir,
         known=list(check.reads.paths),
@@ -177,8 +179,6 @@ def investigate(job, agent, repo, plan, spec, check, runner, state, observation)
             prompt = instruction + json.dumps(
                 dict(base, feedback=feedback), ensure_ascii=False
             )
-            if len(prompt.encode()) > 16384:
-                break
         state = dict(
             state,
             calls=state["calls"] + 1,
@@ -366,6 +366,7 @@ def prepare_once(job, repo, plan, spec, agent=None):
         job.check()
         job.log("数据核对", "正在比对作者的读取方式和公开数据说明。")
         context = dict(
+            execution_plan=execution_plan(plan),
             dataset=check.name, experiment=plan.experiment_name,
             required=wanted, available=files,
             publication={k:str(metadata.get(k,""))[:1200] for k in ("title","description","doi","version")},
@@ -415,6 +416,7 @@ def repair_run(job, agent, sandbox, request, failure):
         "cwd": request.subdir,
         "files": list(refs)[:80],
         "goal": job.state["plan"]["experiment_name"],
+        "execution_plan": execution_plan(job.state["plan"]),
     }
     attempts = job.state.get("runtime_calls", 0)
     while True:
@@ -426,7 +428,7 @@ def repair_run(job, agent, sandbox, request, failure):
 只返回 JSON。可查阅 {"action":"inspect","queries":[{"tool":"read_excerpt","id":"相对路径"}]}，
 试验 {"action":"check","source":"隔离检查脚本"}，或提出最小兼容性修正
 {"action":"edit","id":"Python 文件","old":"原片段","new":"替换片段"}。
-根据运行证据选择最小修复，保持算法、实验条件、数据、划分和指标不变。禁止伪造输出或绕过检查。无法继续时返回 {"action":"pause"}。
+对照 execution_plan 的步骤和风险修复已验证的问题。兼容性修正须保持当前实验方案的算法和评价口径，不得私自改换实验、伪造输出或绕过检查。无法继续时返回 {"action":"pause"}。
 """
         try:
             raw = agent.run_agent_turn(
